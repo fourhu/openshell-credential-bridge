@@ -10,14 +10,16 @@ import (
 	"path/filepath"
 
 	"github.com/fourhu/openshell-credential-bridge/internal/storage"
+	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
 const (
-	schemaVersion = 1
-	createObjects = `CREATE TABLE credential_objects (
+	schemaVersion             = 1
+	postgresInitLock    int64 = 0x4352454442524944
+	createSQLiteObjects       = `CREATE TABLE credential_objects (
 		object_type TEXT NOT NULL,
 		id TEXT NOT NULL,
 		name TEXT NOT NULL,
@@ -33,10 +35,31 @@ const (
 		updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
 		PRIMARY KEY (object_type, id)
 	)`
-	createMetadata = `CREATE TABLE bridge_metadata (
+	createPostgresObjects = `CREATE TABLE credential_objects (
+		object_type TEXT NOT NULL,
+		id TEXT NOT NULL,
+		name TEXT NOT NULL,
+		workspace TEXT NOT NULL,
+		provider_id TEXT NOT NULL,
+		provider TEXT NOT NULL,
+		credential_key TEXT NOT NULL,
+		object_id TEXT NOT NULL,
+		payload BYTEA NOT NULL,
+		labels BYTEA,
+		resource_version BIGINT NOT NULL DEFAULT 1 CHECK (resource_version > 0),
+		created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (object_type, id)
+	)`
+	createSQLiteMetadata = `CREATE TABLE bridge_metadata (
 		singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
 		schema_version INTEGER NOT NULL,
 		key_verifier BLOB NOT NULL
+	)`
+	createPostgresMetadata = `CREATE TABLE bridge_metadata (
+		singleton SMALLINT PRIMARY KEY CHECK (singleton = 1),
+		schema_version INTEGER NOT NULL,
+		key_verifier BYTEA NOT NULL
 	)`
 )
 
@@ -49,8 +72,8 @@ type Store struct {
 
 var _ storage.ObjectStore = (*Store)(nil)
 
-// Open opens an initialized database. Only initialize may create a new database;
-// neither mode changes the schema or verifier of a pre-existing file.
+// Open opens an initialized SQLite database. Only initialize may create a new
+// database; neither mode changes a pre-existing schema or verifier.
 func Open(ctx context.Context, path string, verifier []byte, initialize bool) (*Store, error) {
 	if len(verifier) == 0 {
 		return nil, storage.ErrUnavailable
@@ -63,8 +86,6 @@ func Open(ctx context.Context, path string, verifier []byte, initialize bool) (*
 	if err != nil {
 		return nil, err
 	}
-
-	// mode=rw prevents SQLite from silently creating a replacement file.
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_busy_timeout=5000&_synchronous=FULL"}
 	pool, err := sql.Open(sqlite.DriverName, dsn.String())
 	if err != nil {
@@ -72,20 +93,50 @@ func Open(ctx context.Context, path string, verifier []byte, initialize bool) (*
 	}
 	pool.SetMaxOpenConns(1)
 	pool.SetMaxIdleConns(1)
-	db, err := gorm.Open(sqlite.Dialector{Conn: pool}, &gorm.Config{
-		Logger:               logger.Default.LogMode(logger.Silent),
-		TranslateError:       true,
-		DisableAutomaticPing: true,
-	})
-	store := &Store{db: db, pool: pool}
+	store, err := open(pool, sqlite.Dialector{Conn: pool})
 	if err == nil {
-		err = store.start(ctx, verifier, created)
+		err = store.startSQLite(ctx, verifier, created)
 	}
 	if err != nil {
 		_ = pool.Close()
 		return nil, storage.ErrUnavailable
 	}
 	return store, nil
+}
+
+// OpenPostgres opens a PostgreSQL ObjectStore. Initialization is explicit and
+// serialized inside PostgreSQL; normal runtime never creates or alters schema.
+func OpenPostgres(ctx context.Context, dsn string, verifier []byte, initialize bool) (*Store, error) {
+	if dsn == "" || len(verifier) == 0 {
+		return nil, storage.ErrUnavailable
+	}
+	pool, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, storage.ErrUnavailable
+	}
+	pool.SetMaxOpenConns(10)
+	pool.SetMaxIdleConns(2)
+	store, err := open(pool, postgres.New(postgres.Config{Conn: pool}))
+	if err == nil {
+		err = store.startPostgres(ctx, verifier, initialize)
+	}
+	if err != nil {
+		_ = pool.Close()
+		return nil, storage.ErrUnavailable
+	}
+	return store, nil
+}
+
+func open(pool *sql.DB, dialector gorm.Dialector) (*Store, error) {
+	db, err := gorm.Open(dialector, &gorm.Config{
+		Logger:               logger.Default.LogMode(logger.Silent),
+		TranslateError:       true,
+		DisableAutomaticPing: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Store{db: db, pool: pool}, nil
 }
 
 func prepareFile(path string, initialize bool) (bool, error) {
@@ -108,29 +159,17 @@ func prepareFile(path string, initialize bool) (bool, error) {
 	return false, nil
 }
 
-func (s *Store) start(ctx context.Context, verifier []byte, created bool) error {
+func (s *Store) startSQLite(ctx context.Context, verifier []byte, created bool) error {
 	db := s.db.WithContext(ctx)
 	if !created {
-		var version int
-		var storedVerifier []byte
-		err := db.Raw(`SELECT schema_version, key_verifier FROM bridge_metadata WHERE singleton = 1`).
-			Row().Scan(&version, &storedVerifier)
-		if err != nil || version != schemaVersion || subtle.ConstantTimeCompare(verifier, storedVerifier) != 1 {
-			return storage.ErrUnavailable
-		}
-		// Validate the expected table even if it has no rows.
-		err = db.Raw(`SELECT object_type, id, name, workspace, provider_id, provider, credential_key, object_id,
-			payload, labels, resource_version, created_at, updated_at FROM credential_objects WHERE 0`).
-			Row().Scan()
-		if !errors.Is(err, sql.ErrNoRows) {
-			return storage.ErrUnavailable
+		if err := validateSchema(db, verifier); err != nil {
+			return err
 		}
 		var integrity string
 		if err := db.Raw(`PRAGMA integrity_check(1)`).Row().Scan(&integrity); err != nil || integrity != "ok" {
 			return storage.ErrUnavailable
 		}
 	}
-
 	var journal string
 	if err := db.Raw(`PRAGMA journal_mode = WAL`).Row().Scan(&journal); err != nil || journal != "wal" {
 		return storage.ErrUnavailable
@@ -139,15 +178,141 @@ func (s *Store) start(ctx context.Context, verifier []byte, created bool) error 
 		return nil
 	}
 	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(createObjects).Error; err != nil {
+		if err := tx.Exec(createSQLiteObjects).Error; err != nil {
 			return err
 		}
-		if err := tx.Exec(createMetadata).Error; err != nil {
+		if err := tx.Exec(createSQLiteMetadata).Error; err != nil {
 			return err
 		}
-		return tx.Exec(`INSERT INTO bridge_metadata (singleton, schema_version, key_verifier) VALUES (1, ?, ?)`,
-			schemaVersion, verifier).Error
+		return insertMetadata(tx, verifier)
 	})
+}
+
+func (s *Store) startPostgres(ctx context.Context, verifier []byte, initialize bool) error {
+	db := s.db.WithContext(ctx)
+	if !initialize {
+		if err := validatePostgresSchema(db); err != nil {
+			return err
+		}
+		return validateSchema(db, verifier)
+	}
+	return db.Connection(func(conn *gorm.DB) error {
+		if err := conn.Exec(`SELECT pg_advisory_lock(?)`, postgresInitLock).Error; err != nil {
+			return err
+		}
+		defer func() { _ = conn.Exec(`SELECT pg_advisory_unlock(?)`, postgresInitLock).Error }()
+		return conn.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec(`SET TRANSACTION ISOLATION LEVEL READ COMMITTED`).Error; err != nil {
+				return err
+			}
+			currentSchema, objectSchema, metadataSchema, err := postgresTableSchemas(tx)
+			if err != nil {
+				return err
+			}
+			switch {
+			case objectSchema == "" && metadataSchema == "":
+				if err := tx.Exec(createPostgresObjects).Error; err != nil {
+					return err
+				}
+				if err := tx.Exec(createPostgresMetadata).Error; err != nil {
+					return err
+				}
+				return insertMetadata(tx, verifier)
+			case objectSchema == currentSchema && metadataSchema == currentSchema:
+				if err := validatePostgresSchema(tx); err != nil {
+					return err
+				}
+				return validateSchema(tx, verifier)
+			default:
+				return storage.ErrUnavailable
+			}
+		}, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	})
+}
+
+func postgresTableSchemas(db *gorm.DB) (current, objects, metadata string, err error) {
+	err = db.Raw(`SELECT current_schema(),
+		COALESCE((SELECT n.nspname FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.oid = to_regclass('credential_objects') AND c.relkind IN ('r', 'p')), ''),
+		COALESCE((SELECT n.nspname FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE c.oid = to_regclass('bridge_metadata') AND c.relkind IN ('r', 'p')), '')`).
+		Row().Scan(&current, &objects, &metadata)
+	return
+}
+
+func validatePostgresSchema(db *gorm.DB) error {
+	current, objects, metadata, err := postgresTableSchemas(db)
+	if err != nil || objects != current || metadata != current {
+		return storage.ErrUnavailable
+	}
+	objectsPK, metadataPK, resourceVersionDefault, createdAtDefault, updatedAtDefault, err := postgresSchemaConstraints(db)
+	if err != nil || !objectsPK || !metadataPK || !resourceVersionDefault || !createdAtDefault || !updatedAtDefault {
+		return storage.ErrUnavailable
+	}
+	return nil
+}
+
+func postgresSchemaConstraints(db *gorm.DB) (objects, metadata, resourceVersionDefault, createdAtDefault, updatedAtDefault bool, err error) {
+	err = db.Raw(`SELECT
+		EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+			JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+			WHERE n.nspname = current_schema() AND t.relname = 'credential_objects'
+			AND c.contype = 'p'
+			AND c.conkey = ARRAY[
+				(SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid = t.oid AND attname = 'object_type' AND NOT attisdropped),
+				(SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid = t.oid AND attname = 'id' AND NOT attisdropped)]::smallint[]),
+		EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+			JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+			WHERE n.nspname = current_schema() AND t.relname = 'bridge_metadata'
+			AND c.contype = 'p'
+			AND c.conkey = ARRAY[
+				(SELECT attnum FROM pg_catalog.pg_attribute WHERE attrelid = t.oid AND attname = 'singleton' AND NOT attisdropped)]::smallint[]),
+		EXISTS (SELECT 1 FROM pg_catalog.pg_attrdef d
+			JOIN pg_catalog.pg_class t ON t.oid = d.adrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+			JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.adnum
+			WHERE n.nspname = current_schema() AND t.relname = 'credential_objects'
+			AND a.attname = 'resource_version' AND a.attnotnull),
+		EXISTS (SELECT 1 FROM pg_catalog.pg_attrdef d
+			JOIN pg_catalog.pg_class t ON t.oid = d.adrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+			JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.adnum
+			WHERE n.nspname = current_schema() AND t.relname = 'credential_objects'
+			AND a.attname = 'created_at' AND a.attnotnull),
+		EXISTS (SELECT 1 FROM pg_catalog.pg_attrdef d
+			JOIN pg_catalog.pg_class t ON t.oid = d.adrelid
+			JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+			JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.adnum
+			WHERE n.nspname = current_schema() AND t.relname = 'credential_objects'
+			AND a.attname = 'updated_at' AND a.attnotnull)`).
+		Row().Scan(&objects, &metadata, &resourceVersionDefault, &createdAtDefault, &updatedAtDefault)
+	return
+}
+
+func insertMetadata(db *gorm.DB, verifier []byte) error {
+	return db.Exec(`INSERT INTO bridge_metadata (singleton, schema_version, key_verifier) VALUES (1, ?, ?)`,
+		schemaVersion, verifier).Error
+}
+
+func validateSchema(db *gorm.DB, verifier []byte) error {
+	var version int
+	var storedVerifier []byte
+	err := db.Raw(`SELECT schema_version, key_verifier FROM bridge_metadata WHERE singleton = 1`).
+		Row().Scan(&version, &storedVerifier)
+	if err != nil || version != schemaVersion || subtle.ConstantTimeCompare(verifier, storedVerifier) != 1 {
+		return storage.ErrUnavailable
+	}
+	err = db.Raw(`SELECT object_type, id, name, workspace, provider_id, provider, credential_key, object_id,
+		payload, labels, resource_version, created_at, updated_at FROM credential_objects WHERE 1 = 0`).
+		Row().Scan()
+	if !errors.Is(err, sql.ErrNoRows) {
+		return storage.ErrUnavailable
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -183,9 +348,9 @@ func (s *Store) Put(ctx context.Context, write storage.Write) error {
 	db := s.db.WithContext(ctx)
 	owner := write.Owner
 	if condition.MustCreate {
-		err := db.Exec(`INSERT INTO credential_objects (object_type, id, name, workspace, provider_id, provider, credential_key, object_id, payload)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, write.ObjectType, write.ID, write.ID,
-			owner.Workspace, owner.ProviderID, owner.Provider, owner.CredentialKey, owner.ObjectID, write.Payload).Error
+		err := db.Exec(`INSERT INTO credential_objects (object_type, id, name, workspace, provider_id, provider, credential_key, object_id, payload, resource_version)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, write.ObjectType, write.ID, write.ID,
+			owner.Workspace, owner.ProviderID, owner.Provider, owner.CredentialKey, owner.ObjectID, write.Payload, int64(1)).Error
 		switch {
 		case errors.Is(err, gorm.ErrDuplicatedKey):
 			return storage.ErrAlreadyExists
@@ -196,8 +361,6 @@ func (s *Store) Put(ctx context.Context, write storage.Write) error {
 		}
 	}
 
-	// SQLite INTEGERs are signed; unsigned values outside the column's range
-	// become negative here and cannot match a positive resource version.
 	result := db.Exec(`UPDATE credential_objects SET payload = ?, resource_version = resource_version + 1, updated_at = CURRENT_TIMESTAMP
 		WHERE object_type = ? AND id = ? AND resource_version = ?
 		AND workspace = ? AND provider_id = ? AND provider = ? AND credential_key = ? AND object_id = ?`,
@@ -222,8 +385,6 @@ func (s *Store) Delete(ctx context.Context, key storage.Key, expected uint64) er
 		if result.RowsAffected == 1 {
 			return nil
 		}
-		// No match is idempotent only if the object is absent. Check under the
-		// same transaction so this classification cannot race another mutation.
 		var found int
 		err := tx.Raw(`SELECT 1 FROM credential_objects WHERE object_type = ? AND id = ?`, key.ObjectType, key.ID).
 			Row().Scan(&found)
