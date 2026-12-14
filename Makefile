@@ -1,4 +1,4 @@
-PACKAGES := ./internal/cache ./internal/config ./internal/crypto ./internal/driver ./internal/observe ./internal/server ./internal/storage/gormstore ./internal/vault
+PACKAGES := ./internal/cache ./internal/ciworkflow ./internal/config ./internal/crypto ./internal/driver ./internal/observe ./internal/server ./internal/storage/gormstore ./internal/vault
 MODULE := github.com/AIAgentRuntime/openshell-credential-bridge
 PROTO_MAP := credential_driver:credentials datamodel:datamodel extension:extension openshell:openshell options:options sandbox:sandbox
 VERSION ?= $(shell cat VERSION)
@@ -36,7 +36,7 @@ chart-check:
 	helm lint charts/openshell-credential-bridge -f charts/openshell-credential-bridge/examples/privatejwt-values.yaml
 	helm lint charts/openshell-credential-bridge -f charts/openshell-credential-bridge/examples/privatejwt-files-values.yaml
 	helm template bridge charts/openshell-credential-bridge -f charts/openshell-credential-bridge/examples/bridge-values.yaml --show-only templates/configmap.yaml | grep -q '^  credential-bridge.yaml:'
-	helm template bridge charts/openshell-credential-bridge -f charts/openshell-credential-bridge/examples/privatejwt-values.yaml --show-only templates/configmap.yaml | grep -q 'profileID: service-profile'
+	helm template bridge charts/openshell-credential-bridge -f charts/openshell-credential-bridge/examples/privatejwt-values.yaml --show-only templates/configmap.yaml | grep -q 'enabled: true'
 	helm template bridge charts/openshell-credential-bridge -f charts/openshell-credential-bridge/examples/privatejwt-values.yaml --show-only templates/configmap.yaml | grep -q 'providerPollInterval: "60s"'
 	helm template bridge charts/openshell-credential-bridge -f charts/openshell-credential-bridge/examples/privatejwt-values.yaml --set privateKeyJWT.providerPollInterval=15s --show-only templates/configmap.yaml | grep -q 'providerPollInterval: "15s"'
 	helm template bridge charts/openshell-credential-bridge -f charts/openshell-credential-bridge/examples/privatejwt-values.yaml --set privateKeyJWT.providerPollInterval=15 --show-only templates/configmap.yaml 2>&1 | grep -q 'providerPollInterval'

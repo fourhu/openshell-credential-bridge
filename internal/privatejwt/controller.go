@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
-	"strings"
 	"sync"
 	"time"
 
@@ -87,8 +86,14 @@ type instanceKey struct {
 }
 
 type outputKey struct {
-	workspace string
-	reference string
+	workspace   string
+	profileID   string
+	fingerprint string
+	reference   string
+}
+
+func identityKey(workspace string, contract Contract, registration Registration) outputKey {
+	return outputKey{workspace: workspace, profileID: contract.ProfileID, fingerprint: contract.Fingerprint, reference: registration.AccessTokenRef}
 }
 
 type sharedOutput struct {
@@ -121,6 +126,7 @@ type Controller struct {
 	registrations        map[registrationKey]Registration
 	workspaces           []Workspace
 	gateway              Gateway
+	defaultSource        string
 	providerPollInterval time.Duration
 	knownWorkspaces      map[string]struct{}
 	reader               Reader
@@ -148,10 +154,17 @@ func NewControllerWithRegistry(registrations []Registration, workspaces []Worksp
 	if reader == nil || tokens == nil {
 		return nil, errors.New("private_key_jwt reader and token registry are required")
 	}
+	defaultSource := "vault"
 	registry := make(map[registrationKey]Registration, len(registrations))
 	for _, registration := range registrations {
-		if registration.ProfileID == "" || registration.ID == "" || (registration.SourceMode != "vault" && registration.SourceMode != "files") || registration.PrivateKeyRef == "" || registration.AccessTokenRef == "" || registration.TokenEndpoint == "" || registration.ClientID == "" || registration.Audience == "" || registration.CredentialKey == "" {
+		if registration.SourceMode == "vault" || registration.SourceMode == "files" {
+			defaultSource = registration.SourceMode
+		}
+		if registration.ProfileID == "" || registration.PrivateKeyRef == "" || registration.AccessTokenRef == "" || registration.TokenEndpoint == "" || registration.ClientID == "" || registration.CredentialKey == "" {
 			return nil, errors.New("private_key_jwt registration is incomplete")
+		}
+		if registration.ID == "" {
+			registration.ID = registration.ProfileID
 		}
 		if registration.AssertionTTL <= 0 {
 			registration.AssertionTTL = DefaultAssertionTTL
@@ -181,6 +194,7 @@ func NewControllerWithRegistry(registrations []Registration, workspaces []Worksp
 	return &Controller{
 		registrations:   registry,
 		workspaces:      normalizedWorkspaces,
+		defaultSource:   defaultSource,
 		knownWorkspaces: make(map[string]struct{}),
 		reader:          reader,
 		tokens:          tokens,
@@ -208,50 +222,24 @@ func NewControllerWithRegistry(registrations []Registration, workspaces []Worksp
 // NewControllerWithGateway wires the production sidecar mode: one client-mTLS
 // Gateway client performs all-workspaces discovery, while named workspace
 // operations are selected from each discovered Provider instance.
-func NewControllerWithGateway(registrations []Registration, client Gateway, providerPollInterval time.Duration, reader Reader, logger *slog.Logger, observer *observe.Observer, tokens *tokenregistry.Registry) (*Controller, error) {
+func NewControllerWithGateway(client Gateway, providerPollInterval time.Duration, reader Reader, defaultSource string, logger *slog.Logger, observer *observe.Observer, tokens *tokenregistry.Registry) (*Controller, error) {
 	if client == nil || providerPollInterval <= 0 {
 		return nil, errors.New("private_key_jwt Gateway client and provider poll interval are required")
 	}
-	controller, err := NewControllerWithRegistry(registrations, nil, reader, nil, logger, observer, tokens)
+	controller, err := NewControllerWithRegistry(nil, nil, reader, nil, logger, observer, tokens)
 	if err != nil {
 		return nil, err
 	}
 	controller.gateway = client
 	controller.providerPollInterval = providerPollInterval
+	if defaultSource == "files" || defaultSource == "vault" {
+		controller.defaultSource = defaultSource
+	}
 	return controller, nil
 }
 
 // Run performs an immediate startup rescan, then bounded polling until ctx is
 // canceled. A failed reconcile is retained as in-memory state and retried.
-func validateRegistrationContract(contract Contract, registration Registration) error {
-	if contract.ProfileID != registration.ProfileID || contract.RegistrationID != registration.ID {
-		return errors.New("profile annotation does not map to the configured profile/registration")
-	}
-	if contract.CredentialKey != registration.CredentialKey {
-		return errors.New("profile annotation does not match registration credential key")
-	}
-	return nil
-}
-
-func registrationScopes(scope string) []string {
-	if strings.TrimSpace(scope) == "" {
-		return nil
-	}
-	return strings.Fields(scope)
-}
-
-func (r Registration) contract(profile Contract) Contract {
-	profile.TokenEndpoint = r.TokenEndpoint
-	profile.ClientID = r.ClientID
-	profile.Audience = r.Audience
-	profile.Scope = strings.Join(registrationScopes(r.Scope), " ")
-	profile.AssertionTTL = r.AssertionTTL
-	profile.RefreshBefore = r.RefreshBefore
-	profile.TokenTimeout = r.TokenTimeout
-	profile.CredentialKey = r.CredentialKey
-	return profile
-}
-
 func (c *Controller) Run(ctx context.Context) {
 	if c.gateway != nil {
 		c.runAllWorkspaces(ctx)
@@ -383,6 +371,9 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 				continue
 			}
 			contract, profileErr = ParseContract(profile)
+			if errors.Is(profileErr, ErrNotManaged) {
+				continue
+			}
 			if profileErr != nil {
 				c.event("profile_rejected", workspace.Name, metadata.GetId(), metadata.GetName(), "", provider.GetType(), profileErr, 0)
 				continue
@@ -393,17 +384,8 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 			}
 			contracts[provider.GetType()] = contract
 		}
-		registryKey := registrationKey{profileID: contract.ProfileID, registrationID: contract.RegistrationID}
-		registration, ok := c.registrations[registryKey]
-		if !ok {
-			c.event("registration_unknown", workspace.Name, metadata.GetId(), metadata.GetName(), contract.CredentialKey, contract.RegistrationID, nil, 0)
-			continue
-		}
-		if err := validateRegistrationContract(contract, registration); err != nil {
-			c.event("registration_rejected", workspace.Name, metadata.GetId(), metadata.GetName(), contract.CredentialKey, contract.RegistrationID, err, 0)
-			continue
-		}
-		contract = registration.contract(contract)
+		registryKey := registrationKey{profileID: contract.ProfileID, registrationID: contract.ProfileID}
+		registration := registrationFromContract(contract, c.defaultSource)
 		if previous, ok := registrationContracts[registryKey]; ok && previous != contract.Fingerprint {
 			conflicts[registryKey] = true
 			c.removeRegistrationInstances(workspace.Name, registryKey)
@@ -428,7 +410,7 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 				delete(c.instances, key)
 				removed++
 				c.tokens.Unregister(tokenregistry.Owner{Workspace: key.workspace, ProviderID: key.providerID, Provider: current.target.ProviderName, CredentialKey: key.credentialKey}, current.registration.AccessTokenRef)
-				c.event("instance_removed", key.workspace, key.providerID, current.target.ProviderName, key.credentialKey, current.contract.RegistrationID, nil, 0)
+				c.event("instance_removed", key.workspace, key.providerID, current.target.ProviderName, key.credentialKey, current.contract.ProfileID, nil, 0)
 			}
 		}
 	}
@@ -508,8 +490,24 @@ func (c *Controller) reconcileInstance(ctx context.Context, key instanceKey, dis
 	if !exists {
 		current = &discovered
 		c.instances[key] = current
-		c.event("instance_discovered", key.workspace, key.providerID, key.providerID, key.credentialKey, discovered.contract.RegistrationID, nil, 0)
+		c.event("instance_discovered", key.workspace, key.providerID, key.providerID, key.credentialKey, discovered.contract.ProfileID, nil, 0)
 	} else {
+		oldOwner := tokenregistry.Owner{Workspace: key.workspace, ProviderID: key.providerID, Provider: current.target.ProviderName, CredentialKey: key.credentialKey}
+		oldIdentity := identityKey(key.workspace, current.contract, current.registration)
+		changed := current.contract.Fingerprint != discovered.contract.Fingerprint || current.registration.AccessTokenRef != discovered.registration.AccessTokenRef || current.contract.ProfileID != discovered.contract.ProfileID
+		if changed {
+			c.tokens.Unregister(oldOwner, current.registration.AccessTokenRef)
+			delete(c.sharedOutputs, oldIdentity)
+			current.sourceDigest = ""
+			current.tokenDigest = ""
+			current.publishedTokenDigest = ""
+			current.expiresAt = time.Time{}
+			current.publishedExpiresAt = time.Time{}
+			current.sourceCheckedAt = time.Time{}
+			current.pendingPublish = false
+			current.retryAt = time.Time{}
+			current.retryInterval = 0
+		}
 		current.workspace = discovered.workspace
 		current.target = discovered.target
 		current.contract = discovered.contract
@@ -518,10 +516,10 @@ func (c *Controller) reconcileInstance(ctx context.Context, key instanceKey, dis
 	copy := *current
 	c.stateMu.Unlock()
 	owner := tokenregistry.Owner{Workspace: key.workspace, ProviderID: key.providerID, Provider: copy.target.ProviderName, CredentialKey: key.credentialKey}
-	if err := c.tokens.Register(owner, copy.contract.ProfileID, copy.registration.AccessTokenRef, func(ctx context.Context) (tokenregistry.Value, error) {
+	if err := c.tokens.Register(owner, copy.contract.ProfileID, copy.contract.Fingerprint, copy.registration.AccessTokenRef, func(ctx context.Context) (tokenregistry.Value, error) {
 		return c.ensureToken(ctx, key, false)
 	}); err != nil {
-		c.event("token_binding_rejected", key.workspace, key.providerID, copy.target.ProviderName, key.credentialKey, copy.contract.RegistrationID, err, 0)
+		c.event("token_binding_rejected", key.workspace, key.providerID, copy.target.ProviderName, key.credentialKey, copy.contract.ProfileID, err, 0)
 		return
 	}
 	c.refreshInstance(ctx, key, &copy)
@@ -539,7 +537,7 @@ func (c *Controller) refreshInstance(ctx context.Context, key instanceKey, state
 	}
 	if _, err := c.ensureToken(ctx, key, true); err != nil {
 		c.scheduleRetry(key, state)
-		c.event("token_refresh_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.RegistrationID, err, time.Since(start))
+		c.event("token_refresh_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(start))
 		c.record("privatejwt_exchange", "error", time.Since(start))
 		return
 	}
@@ -559,46 +557,50 @@ func (c *Controller) refreshInstance(ctx context.Context, key instanceKey, state
 // publication. Registry lookups use this callback as a singleflight refresh
 // path when a sandbox resolves a cold, expired, or newly registered binding.
 func (c *Controller) ensureToken(ctx context.Context, key instanceKey, checkSource bool) (tokenregistry.Value, error) {
-	lock := c.outputLock(key.workspace, stateOutputReference(c, key))
+	identity := c.instanceIdentity(key)
+	if identity.reference == "" || identity.fingerprint == "" {
+		return tokenregistry.Value{}, errors.New("private_key_jwt instance is no longer registered")
+	}
+	lock := c.outputLock(identity)
 	lock.Lock()
 	defer lock.Unlock()
 
 	c.stateMu.Lock()
 	current := c.instances[key]
-	if current == nil {
+	if current == nil || identityKey(key.workspace, current.contract, current.registration) != identity {
 		c.stateMu.Unlock()
-		return tokenregistry.Value{}, errors.New("private_key_jwt instance is no longer registered")
+		return tokenregistry.Value{}, errors.New("private_key_jwt contract changed during refresh")
 	}
 	state := *current
 	c.stateMu.Unlock()
 	now := c.now()
 	if !checkSource {
-		if shared, ok := c.sharedOutputFor(key.workspace, state.registration.AccessTokenRef); ok && shared.token != "" && shared.expiresAt.After(now) {
-			c.applySharedToken(key, state.registration, shared)
+		if shared, ok := c.sharedOutputFor(identity); ok && shared.token != "" && shared.expiresAt.After(now) {
+			c.applySharedToken(key, state.contract, state.registration, shared)
 			return tokenregistry.Value{Token: shared.token, ExpiresAt: shared.expiresAt}, nil
 		}
 	}
 
 	privateKey, err := c.reader.Read(ctx, key.workspace, state.registration.SourceMode, state.registration.PrivateKeyRef)
 	if err != nil {
-		c.event("source_read_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.RegistrationID, err, 0)
+		c.event("source_read_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, 0)
 		return tokenregistry.Value{}, err
 	}
 	sourceDigest := digest(privateKey)
-	if shared, ok := c.sharedOutputFor(key.workspace, state.registration.AccessTokenRef); ok && shared.sourceDigest == sourceDigest && shared.token != "" && shared.expiresAt.After(now) {
+	if shared, ok := c.sharedOutputFor(identity); ok && shared.sourceDigest == sourceDigest && shared.token != "" && shared.expiresAt.After(now) {
 		privateKey = ""
-		c.applySharedToken(key, state.registration, shared)
+		c.applySharedToken(key, state.contract, state.registration, shared)
 		return tokenregistry.Value{Token: shared.token, ExpiresAt: shared.expiresAt}, nil
 	}
 	if sourceDigest != state.sourceDigest && state.sourceDigest != "" {
-		c.eventFingerprint("source_change_detected", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.RegistrationID, sourceDigest)
+		c.eventFingerprint("source_change_detected", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, sourceDigest)
 	}
 	minter, err := c.minterFactory(state.contract)
 	if err != nil {
 		privateKey = ""
 		return tokenregistry.Value{}, err
 	}
-	c.event("token_refresh_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.RegistrationID, nil, 0)
+	c.event("token_refresh_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0)
 	token, err := minter.Mint(ctx, privateKey)
 	privateKey = ""
 	if err != nil {
@@ -607,20 +609,28 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, checkSour
 	if token.AccessToken == "" || !token.ExpiresAt.After(now) {
 		return tokenregistry.Value{}, errors.New("private_key_jwt token is empty or expired")
 	}
+	c.stateMu.Lock()
+	current = c.instances[key]
+	if current == nil || identityKey(key.workspace, current.contract, current.registration) != identity {
+		c.stateMu.Unlock()
+		return tokenregistry.Value{}, errors.New("private_key_jwt contract changed during refresh")
+	}
+	c.stateMu.Unlock()
 	newTokenDigest := digest(token.AccessToken)
-	c.eventFingerprint("token_refresh_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.RegistrationID, newTokenDigest)
+	c.eventFingerprint("token_refresh_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, newTokenDigest)
 	shared := sharedOutput{sourceDigest: sourceDigest, tokenDigest: newTokenDigest, token: token.AccessToken, expiresAt: token.ExpiresAt}
-	c.setSharedOutput(key.workspace, state.registration.AccessTokenRef, shared)
-	c.applySharedToken(key, state.registration, shared)
+	c.setSharedOutput(identity, shared)
+	c.applySharedToken(key, state.contract, state.registration, shared)
 	return tokenregistry.Value{Token: token.AccessToken, ExpiresAt: token.ExpiresAt}, nil
 }
 
-func (c *Controller) applySharedToken(key instanceKey, registration Registration, shared sharedOutput) {
-	c.tokens.SetForProfile(key.workspace, registration.ProfileID, registration.AccessTokenRef, shared.token, shared.expiresAt)
+func (c *Controller) applySharedToken(key instanceKey, contract Contract, registration Registration, shared sharedOutput) {
+	c.tokens.SetForProfile(key.workspace, contract.ProfileID, contract.Fingerprint, registration.AccessTokenRef, shared.token, shared.expiresAt)
 	now := c.now()
+	identity := identityKey(key.workspace, contract, registration)
 	c.stateMu.Lock()
 	for instanceKey, current := range c.instances {
-		if instanceKey.workspace == key.workspace && current.registration.ProfileID == registration.ProfileID && current.registration.AccessTokenRef == registration.AccessTokenRef {
+		if identityKey(instanceKey.workspace, current.contract, current.registration) == identity {
 			current.sourceDigest = shared.sourceDigest
 			current.tokenDigest = shared.tokenDigest
 			current.expiresAt = shared.expiresAt
@@ -636,7 +646,7 @@ func (c *Controller) removeRegistrationInstances(workspace string, registryKey r
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	for key, current := range c.instances {
-		if key.workspace == workspace && current.contract.ProfileID == registryKey.profileID && current.contract.RegistrationID == registryKey.registrationID {
+		if key.workspace == workspace && current.contract.ProfileID == registryKey.profileID && current.contract.ProfileID == registryKey.registrationID {
 			delete(c.instances, key)
 			c.tokens.Unregister(tokenregistry.Owner{Workspace: key.workspace, ProviderID: key.providerID, Provider: current.target.ProviderName, CredentialKey: key.credentialKey}, current.registration.AccessTokenRef)
 			c.event("instance_removed", key.workspace, key.providerID, current.target.ProviderName, current.contract.CredentialKey, registryKey.registrationID, nil, 0)
@@ -646,7 +656,7 @@ func (c *Controller) removeRegistrationInstances(workspace string, registryKey r
 
 func (c *Controller) publishGeneration(ctx context.Context, key instanceKey, state *instance, start time.Time) {
 	publishStart := c.now()
-	c.event("gateway_push_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.RegistrationID, nil, 0)
+	c.event("gateway_push_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0)
 	if err := state.workspace.Gateway.PublishGeneration(ctx, state.target, state.expiresAt); err != nil {
 		state.pendingPublish = true
 		c.scheduleRetry(key, state)
@@ -654,7 +664,7 @@ func (c *Controller) publishGeneration(ctx context.Context, key instanceKey, sta
 		if errors.Is(err, gateway.ErrNoDelivery) {
 			name = "gateway_push_pending_no_receipt"
 		}
-		c.event(name, key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.RegistrationID, err, time.Since(publishStart))
+		c.event(name, key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(publishStart))
 		c.record("privatejwt_gateway_publish", "error", time.Since(publishStart))
 		return
 	}
@@ -664,7 +674,7 @@ func (c *Controller) publishGeneration(ctx context.Context, key instanceKey, sta
 	state.retryAt = time.Time{}
 	state.retryInterval = 0
 	c.storeState(key, state)
-	c.event("gateway_push_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.RegistrationID, nil, time.Since(start))
+	c.event("gateway_push_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, time.Since(start))
 	c.record("privatejwt_gateway_publish", "success", time.Since(publishStart))
 }
 
@@ -699,8 +709,7 @@ func (c *Controller) workspaceLock(workspace string) *sync.Mutex {
 	return lock
 }
 
-func (c *Controller) outputLock(workspace, reference string) *sync.Mutex {
-	key := outputKey{workspace: workspace, reference: reference}
+func (c *Controller) outputLock(key outputKey) *sync.Mutex {
 	c.outputLocksMu.Lock()
 	defer c.outputLocksMu.Unlock()
 	if lock := c.outputLocks[key]; lock != nil {
@@ -711,40 +720,40 @@ func (c *Controller) outputLock(workspace, reference string) *sync.Mutex {
 	return lock
 }
 
-func stateOutputReference(c *Controller, key instanceKey) string {
+func (c *Controller) instanceIdentity(key instanceKey) outputKey {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	if current := c.instances[key]; current != nil {
-		return current.registration.AccessTokenRef
+		return identityKey(key.workspace, current.contract, current.registration)
 	}
-	return ""
+	return outputKey{}
 }
 
-func (c *Controller) sharedOutputFor(workspace, reference string) (sharedOutput, bool) {
+func (c *Controller) sharedOutputFor(key outputKey) (sharedOutput, bool) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
-	shared, ok := c.sharedOutputs[outputKey{workspace: workspace, reference: reference}]
+	shared, ok := c.sharedOutputs[key]
 	return shared, ok
 }
 
-func (c *Controller) setSharedOutput(workspace, reference string, shared sharedOutput) {
+func (c *Controller) setSharedOutput(key outputKey, shared sharedOutput) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
-	c.sharedOutputs[outputKey{workspace: workspace, reference: reference}] = shared
+	c.sharedOutputs[key] = shared
 }
 
 func (c *Controller) pruneSharedOutputs(workspace string) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
-	active := make(map[string]struct{})
+	active := make(map[outputKey]struct{})
 	for key, current := range c.instances {
 		if key.workspace == workspace {
-			active[current.registration.AccessTokenRef] = struct{}{}
+			active[identityKey(key.workspace, current.contract, current.registration)] = struct{}{}
 		}
 	}
 	for key := range c.sharedOutputs {
 		if key.workspace == workspace {
-			if _, ok := active[key.reference]; !ok {
+			if _, ok := active[key]; !ok {
 				delete(c.sharedOutputs, key)
 			}
 		}

@@ -54,6 +54,13 @@ See the [README](README.md) for configuration, protocol regeneration, and live
 acceptance requirements. Protocol changes must account for OpenShell v0.1.11 and
 preserve upstream provenance and copyright notices.
 
+Pull request CI (`.github/workflows/ci.yml`) runs Go tests including race, `go vet`,
+proto, format, and chart checks. It does not build or publish container images.
+Image build, smoke, and Docker Hub publish run only on pushes to `main`.
+A manual `workflow_dispatch` of that workflow runs the same quality checks and
+does not build or publish images. Versioned releases stay on
+`.github/workflows/release.yml` for `v*` tags.
+
 ## Scope and review
 
 - Keep changes focused; discuss substantial behavior changes in an issue first.

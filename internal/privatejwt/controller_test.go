@@ -188,14 +188,44 @@ func (fakeControllerMinter) Mint(_ context.Context, key string) (Token, error) {
 	return Token{AccessToken: "access-" + key, ExpiresAt: time.Now().Add(10 * time.Minute)}, nil
 }
 
+type labeledMinter struct{ label string }
+
+func (m labeledMinter) Mint(_ context.Context, key string) (Token, error) {
+	return Token{AccessToken: "access-" + key + "-" + m.label, ExpiresAt: time.Now().Add(10 * time.Minute)}, nil
+}
+
+type blockingMinter struct {
+	started chan struct{}
+	release chan struct{}
+	label   string
+	once    sync.Once
+}
+
+func (m *blockingMinter) Mint(_ context.Context, key string) (Token, error) {
+	m.once.Do(func() {
+		close(m.started)
+		<-m.release
+	})
+	return Token{AccessToken: "access-" + key + "-" + m.label, ExpiresAt: time.Now().Add(10 * time.Minute)}, nil
+}
+
 func testProfile() *openshell.ProviderProfile {
+	return testManagedProfile("profile", "ACCESS_TOKEN", "hcv:secret/data/keys#private_key", "hcv:secret/data/tokens#access_token", "https://issuer.example.com/token", "client")
+}
+
+func testManagedProfile(id, credentialKey, privateKeyRef, accessTokenRef, endpoint, clientID string) *openshell.ProviderProfile {
 	return &openshell.ProviderProfile{
-		Id: "profile",
+		Id: id,
 		Annotations: map[string]string{
-			annotationRegistrationID: "service-auth",
-			annotationCredentialKey:  "ACCESS_TOKEN",
+			annotationKind:          KindPrivateJWTRefresh,
+			annotationCredentialKey: credentialKey,
+			annotationPrivateKeyRef: privateKeyRef,
+			annotationAccessToken:   accessTokenRef,
+			annotationTokenEndpoint: endpoint,
+			annotationClientID:      clientID,
+			annotationSourcePoll:    "1ns",
 		},
-		Credentials: []*openshell.ProviderProfileCredential{{EnvVars: []string{"ACCESS_TOKEN"}}},
+		Credentials: []*openshell.ProviderProfileCredential{{EnvVars: []string{credentialKey}}},
 	}
 }
 
@@ -230,7 +260,7 @@ func TestControllerAllWorkspaceDiscoveryDynamicLifecycleAndRestart(t *testing.T)
 		profiles: map[string]*openshell.ProviderProfile{"profile": testProfile()},
 	}
 	reader := &fakeControllerReader{values: []string{"key-a", "key-b"}}
-	controller, err := NewControllerWithGateway([]Registration{testRegistration("vault")}, gatewayFake, time.Minute, reader, nil, nil, tokenregistry.New())
+	controller, err := NewControllerWithGateway(gatewayFake, time.Minute, reader, "vault", nil, nil, tokenregistry.New())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +287,7 @@ func TestControllerAllWorkspaceDiscoveryDynamicLifecycleAndRestart(t *testing.T)
 		t.Fatalf("deleted workspace token remained available: matched=%v err=%v", matched, err)
 	}
 
-	restarted, err := NewControllerWithGateway([]Registration{testRegistration("vault")}, gatewayFake, time.Minute, &fakeControllerReader{values: []string{"key-restart"}}, nil, nil, tokenregistry.New())
+	restarted, err := NewControllerWithGateway(gatewayFake, time.Minute, &fakeControllerReader{values: []string{"key-restart"}}, "vault", nil, nil, tokenregistry.New())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +304,7 @@ func TestControllerRecoversWhenGatewayBecomesAvailable(t *testing.T) {
 		providers: []*datamodel.Provider{{Metadata: &datamodel.ObjectMeta{Id: "a", Name: "provider-a", Workspace: "team-a", ResourceVersion: 3}, Type: "profile"}},
 		profiles:  map[string]*openshell.ProviderProfile{"profile": testProfile()},
 	}
-	controller, err := NewControllerWithGateway([]Registration{testRegistration("vault")}, gatewayFake, time.Hour, &fakeControllerReader{values: []string{"key-a"}}, nil, nil, tokenregistry.New())
+	controller, err := NewControllerWithGateway(gatewayFake, time.Hour, &fakeControllerReader{values: []string{"key-a"}}, "vault", nil, nil, tokenregistry.New())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +371,7 @@ func TestControllerControlPlaneFailuresIncrementErrorMetric(t *testing.T) {
 			logger := slog.New(slog.NewJSONHandler(logs, nil))
 			obs := observe.New(nil)
 			gatewayFake := &fakeControllerGateway{listErr: status.Error(tc.code, "gateway-secret-canary")}
-			controller, err := NewControllerWithGateway([]Registration{testRegistration("vault")}, gatewayFake, time.Minute, &fakeControllerReader{}, logger, obs, tokenregistry.New())
+			controller, err := NewControllerWithGateway(gatewayFake, time.Minute, &fakeControllerReader{}, "vault", logger, obs, tokenregistry.New())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -648,16 +678,8 @@ func TestControllerRemovesDeletedProviderOnSuccessfulRescan(t *testing.T) {
 }
 
 func TestControllerIsolatesProfilesAndProviderInstances(t *testing.T) {
-	profileA := &openshell.ProviderProfile{
-		Id:          "profile-a",
-		Annotations: map[string]string{annotationRegistrationID: "reg-a", annotationCredentialKey: "A_TOKEN"},
-		Credentials: []*openshell.ProviderProfileCredential{{EnvVars: []string{"A_TOKEN"}}},
-	}
-	profileB := &openshell.ProviderProfile{
-		Id:          "profile-b",
-		Annotations: map[string]string{annotationRegistrationID: "reg-b", annotationCredentialKey: "B_TOKEN"},
-		Credentials: []*openshell.ProviderProfileCredential{{EnvVars: []string{"B_TOKEN"}}},
-	}
+	profileA := testManagedProfile("profile-a", "A_TOKEN", "hcv:secret/data/keys/a#private_key", "hcv:secret/data/tokens/a#access_token", "https://issuer-a.example.com/token", "client-a")
+	profileB := testManagedProfile("profile-b", "B_TOKEN", "hcv:secret/data/keys/b#private_key", "hcv:secret/data/tokens/b#access_token", "https://issuer-b.example.com/token", "client-b")
 	gatewayFake := &fakeControllerGateway{
 		providers: []*datamodel.Provider{
 			testProviderType("a1", "a-one", "profile-a"), testProviderType("a2", "a-two", "profile-a"),
@@ -667,11 +689,7 @@ func TestControllerIsolatesProfilesAndProviderInstances(t *testing.T) {
 	}
 	reader := &fakeControllerReader{values: []string{"key-a", "key-a", "key-b", "key-b"}}
 	writer := &fakeControllerWriter{}
-	registrations := []Registration{
-		testRegistrationValues("profile-a", "reg-a", "vault", "hcv:secret/data/keys/a#private_key", "https://issuer-a.example.com/token", "client-a", "https://issuer-a.example.com/token", "A_TOKEN", "hcv:secret/data/tokens/a#access_token"),
-		testRegistrationValues("profile-b", "reg-b", "vault", "hcv:secret/data/keys/b#private_key", "https://issuer-b.example.com/token", "client-b", "https://issuer-b.example.com/token", "B_TOKEN", "hcv:secret/data/tokens/b#access_token"),
-	}
-	controller, err := NewController(registrations, []Workspace{{Name: "team-a", PollInterval: time.Minute, Gateway: gatewayFake}}, reader, writer, nil, nil)
+	controller, err := NewController(nil, []Workspace{{Name: "team-a", PollInterval: time.Minute, Gateway: gatewayFake}}, reader, writer, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -707,6 +725,138 @@ func TestControllerIsolatesProfilesAndProviderInstances(t *testing.T) {
 	}
 	if len(gatewayFake.updates) != 4 {
 		t.Fatalf("generation updates = %d, want 4", len(gatewayFake.updates))
+	}
+}
+
+func TestControllerReadsAnnotationUpdatesAndDropsUnmanagedProfiles(t *testing.T) {
+	profile := testProfile()
+	gatewayFake := &fakeControllerGateway{
+		providers: []*datamodel.Provider{testProvider("p1", "one")},
+		profiles:  map[string]*openshell.ProviderProfile{"profile": profile},
+	}
+	controller, err := NewController(nil, []Workspace{{Name: "team-a", PollInterval: time.Minute, Gateway: gatewayFake}}, &fakeControllerReader{values: []string{"key-a", "key-b"}}, &fakeControllerWriter{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.minterFactory = func(Contract) (Minter, error) { return fakeControllerMinter{}, nil }
+	controller.reconcileWorkspace(context.Background(), controller.workspaces[0])
+	if got := registeredToken(t, controller, "p1", "one", "ACCESS_TOKEN", "hcv:secret/data/tokens#access_token"); got != "access-key-a" {
+		t.Fatalf("token = %q", got)
+	}
+	profile.Annotations[annotationClientID] = "client-rotated"
+	controller.reconcileWorkspace(context.Background(), controller.workspaces[0])
+	controller.stateMu.Lock()
+	state := controller.instances[instanceKey{workspace: "team-a", providerID: "p1", credentialKey: "ACCESS_TOKEN"}]
+	if state == nil || state.contract.ClientID != "client-rotated" {
+		controller.stateMu.Unlock()
+		t.Fatalf("annotation update not applied: %+v", state)
+	}
+	controller.stateMu.Unlock()
+	if got := registeredToken(t, controller, "p1", "one", "ACCESS_TOKEN", "hcv:secret/data/tokens#access_token"); got != "access-key-b" {
+		t.Fatalf("rotated contract token = %q, want reminted access-key-b", got)
+	}
+	delete(profile.Annotations, annotationKind)
+	controller.reconcileWorkspace(context.Background(), controller.workspaces[0])
+	if _, matched, _ := controller.tokens.Lookup(context.Background(), tokenregistry.Owner{Workspace: "team-a", ProviderID: "p1", Provider: "one", CredentialKey: "ACCESS_TOKEN"}, "hcv:secret/data/tokens#access_token"); matched {
+		t.Fatal("unmanaged profile token remained")
+	}
+}
+
+func TestControllerIsolatesSharedOutputAcrossProfiles(t *testing.T) {
+	const sharedRef = "hcv:secret/data/tokens/shared#access_token"
+	const sharedKey = "hcv:secret/data/keys/shared#private_key"
+	profileA := testManagedProfile("profile-a", "A_TOKEN", sharedKey, sharedRef, "https://issuer-a.example.com/token", "client-a")
+	profileA.Annotations[annotationScope] = "scope-a"
+	profileB := testManagedProfile("profile-b", "B_TOKEN", sharedKey, sharedRef, "https://issuer-b.example.com/token", "client-b")
+	profileB.Annotations[annotationScope] = "scope-b"
+	gatewayFake := &fakeControllerGateway{
+		providers: []*datamodel.Provider{testProviderType("a1", "a-one", "profile-a"), testProviderType("b1", "b-one", "profile-b")},
+		profiles:  map[string]*openshell.ProviderProfile{"profile-a": profileA, "profile-b": profileB},
+	}
+	controller, err := NewController(nil, []Workspace{{Name: "team-a", PollInterval: time.Minute, Gateway: gatewayFake}}, &fakeControllerReader{values: []string{"key-a", "key-a"}}, &fakeControllerWriter{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.minterFactory = func(contract Contract) (Minter, error) {
+		return labeledMinter{label: contract.ClientID + "/" + contract.Scope}, nil
+	}
+	controller.reconcileWorkspace(context.Background(), controller.workspaces[0])
+	if got := registeredToken(t, controller, "a1", "a-one", "A_TOKEN", sharedRef); got != "access-key-a-client-a/scope-a" {
+		t.Fatalf("profile-a token = %q", got)
+	}
+	if got := registeredToken(t, controller, "b1", "b-one", "B_TOKEN", sharedRef); got != "access-key-a-client-b/scope-b" {
+		t.Fatalf("profile-b token = %q", got)
+	}
+}
+
+func TestControllerLateMintDoesNotOverwriteNewContract(t *testing.T) {
+	profile := testProfile()
+	gatewayFake := &fakeControllerGateway{
+		providers: []*datamodel.Provider{testProvider("p1", "one")},
+		profiles:  map[string]*openshell.ProviderProfile{"profile": profile},
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	controller, err := NewController(nil, []Workspace{{Name: "team-a", PollInterval: time.Minute, Gateway: gatewayFake}}, &fakeControllerReader{values: []string{"key-a", "key-b"}}, &fakeControllerWriter{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.minterFactory = func(contract Contract) (Minter, error) {
+		return labeledMinter{label: contract.ClientID}, nil
+	}
+	controller.reconcileWorkspace(context.Background(), controller.workspaces[0])
+	if got := registeredToken(t, controller, "p1", "one", "ACCESS_TOKEN", "hcv:secret/data/tokens#access_token"); got != "access-key-a-client" {
+		t.Fatalf("initial token = %q", got)
+	}
+	controller.minterFactory = func(contract Contract) (Minter, error) {
+		if contract.ClientID == "client" {
+			return &blockingMinter{started: started, release: release, label: contract.ClientID}, nil
+		}
+		return labeledMinter{label: contract.ClientID}, nil
+	}
+	controller.stateMu.Lock()
+	controller.sharedOutputs = map[outputKey]sharedOutput{}
+	controller.stateMu.Unlock()
+	controller.tokens.Clear()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := controller.tokens.Lookup(context.Background(), tokenregistry.Owner{Workspace: "team-a", ProviderID: "p1", Provider: "one", CredentialKey: "ACCESS_TOKEN"}, "hcv:secret/data/tokens#access_token")
+		done <- err
+	}()
+	<-started
+	profile.Annotations[annotationClientID] = "client-rotated"
+	controller.reconcileWorkspace(context.Background(), controller.workspaces[0])
+	if got := registeredToken(t, controller, "p1", "one", "ACCESS_TOKEN", "hcv:secret/data/tokens#access_token"); got != "access-key-b-client-rotated" {
+		t.Fatalf("new contract token = %q", got)
+	}
+	close(release)
+	if err := <-done; err != nil && !errors.Is(err, tokenregistry.ErrUnavailable) {
+		t.Fatalf("stale lookup err = %v", err)
+	}
+	if got := registeredToken(t, controller, "p1", "one", "ACCESS_TOKEN", "hcv:secret/data/tokens#access_token"); got != "access-key-b-client-rotated" {
+		t.Fatalf("stale mint overwrote token = %q", got)
+	}
+}
+
+func TestControllerAccessTokenRefChangeDropsOldBinding(t *testing.T) {
+	profile := testProfile()
+	gatewayFake := &fakeControllerGateway{
+		providers: []*datamodel.Provider{testProvider("p1", "one")},
+		profiles:  map[string]*openshell.ProviderProfile{"profile": profile},
+	}
+	controller, err := NewController(nil, []Workspace{{Name: "team-a", PollInterval: time.Minute, Gateway: gatewayFake}}, &fakeControllerReader{values: []string{"key-a", "key-b"}}, &fakeControllerWriter{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller.minterFactory = func(Contract) (Minter, error) { return fakeControllerMinter{}, nil }
+	controller.reconcileWorkspace(context.Background(), controller.workspaces[0])
+	profile.Annotations[annotationAccessToken] = "hcv:secret/data/tokens/rotated#access_token"
+	controller.reconcileWorkspace(context.Background(), controller.workspaces[0])
+	if _, matched, _ := controller.tokens.Lookup(context.Background(), tokenregistry.Owner{Workspace: "team-a", ProviderID: "p1", Provider: "one", CredentialKey: "ACCESS_TOKEN"}, "hcv:secret/data/tokens#access_token"); matched {
+		t.Fatal("old access_token_ref binding remained")
+	}
+	if got := registeredToken(t, controller, "p1", "one", "ACCESS_TOKEN", "hcv:secret/data/tokens/rotated#access_token"); got != "access-key-b" {
+		t.Fatalf("new ref token = %q", got)
 	}
 }
 
