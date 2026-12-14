@@ -71,7 +71,8 @@ cache:
 gatewayClient:
   # -- Local Gateway sidecar HTTPS authority.
   target: https://127.0.0.1:8080
-  # -- Existing Secret containing a dedicated OU=operator client certificate.
+  # -- Existing Secret containing the Gateway client certificate and key.
+  # -- Bridge does not require a specific subject OU; Gateway decides authorization.
   # -- Keys default to the Kubernetes TLS convention below.
   existingSecret: ""
   certKey: tls.crt
@@ -174,7 +175,7 @@ gateway:
   workloadName: openshell
   # -- Name of the Gateway container that receives the socket mount.
   containerName: openshell-gateway
-  # -- Leave unset unless an operator TLS Secret is configured. When it is set,
+  # -- Leave unset unless a Gateway client TLS Secret is configured. When it is set,
   # -- use the existing Pod fsGroup so the nonroot Bridge UID can read 0440 files.
   fsGroup: null
 
