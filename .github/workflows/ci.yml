@@ -42,8 +42,11 @@ jobs:
           make fmt-check
           make chart-check
 
+  # Image build, smoke, and publish are main-push only. Pull requests and
+  # workflow_dispatch run go-quality and must not build or push images.
   docker:
     name: Docker linux/amd64
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -64,11 +67,7 @@ jobs:
   publish:
     name: Publish Docker Hub image
     needs: [go-quality, docker]
-    if: >-
-      needs.go-quality.result == 'success' &&
-      needs.docker.result == 'success' &&
-      (github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:

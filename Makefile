@@ -1,4 +1,4 @@
-PACKAGES := ./internal/cache ./internal/config ./internal/crypto ./internal/driver ./internal/observe ./internal/server ./internal/storage/gormstore ./internal/vault
+PACKAGES := ./internal/cache ./internal/ciworkflow ./internal/config ./internal/crypto ./internal/driver ./internal/observe ./internal/server ./internal/storage/gormstore ./internal/vault
 MODULE := github.com/AIAgentRuntime/openshell-credential-bridge
 PROTO_MAP := credential_driver:credentials datamodel:datamodel extension:extension openshell:openshell options:options sandbox:sandbox
 VERSION ?= $(shell cat VERSION)

@@ -2,10 +2,11 @@
 
 Two workflows publish to `docker.io/laiks/openshell-credential-bridge`:
 
-- **Publish** (`.github/workflows/publish.yml`) runs on every push to `main` and
-  pushes `:main` plus an immutable `:sha-<commit>` tag. It runs the same checks gate
-  as a release. Only a push to `main` publishes, never a pull request, so registry
-  credentials never meet code from a fork.
+- **CI** (`.github/workflows/ci.yml`) runs Go and chart quality checks on pull
+  requests, pushes to `main`, and manual `workflow_dispatch`. Image build, smoke,
+  and Docker Hub development tags run only on a push to `main`, never on a pull
+  request or `workflow_dispatch`, so registry credentials never meet pull-request
+  or manually dispatched code.
 - **Release** (`.github/workflows/release.yml`) runs on protected `v*` tags and
   publishes a signed immutable version, as described below.
 
