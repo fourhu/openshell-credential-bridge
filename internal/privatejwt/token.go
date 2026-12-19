@@ -49,10 +49,16 @@ func (e *TokenEndpointError) Error() string {
 }
 
 func (e *TokenEndpointError) Unwrap() error {
-	if e.Category == "status" {
+	switch e.Category {
+	case "status":
 		return ErrTokenEndpoint
+	case "canceled":
+		return context.Canceled
+	case "timeout":
+		return context.DeadlineExceeded
+	default:
+		return nil
 	}
-	return nil
 }
 
 // Config contains non-secret settings for one token exchange. Instance
