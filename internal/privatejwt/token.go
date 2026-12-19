@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -33,16 +34,45 @@ var (
 	ErrKey           = errors.New("private_key_jwt key is invalid")
 )
 
+// TokenEndpointError classifies a token HTTP failure without retaining the
+// upstream body or transport error in a loggable error chain.
+type TokenEndpointError struct {
+	Category   string
+	StatusCode int
+}
+
+func (e *TokenEndpointError) Error() string {
+	if e.StatusCode != 0 {
+		return fmt.Sprintf("private_key_jwt token endpoint %s (HTTP status %d)", e.Category, e.StatusCode)
+	}
+	return "private_key_jwt token endpoint " + e.Category
+}
+
+func (e *TokenEndpointError) Unwrap() error {
+	switch e.Category {
+	case "status":
+		return ErrTokenEndpoint
+	case "canceled":
+		return context.Canceled
+	case "timeout":
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
 // Config contains non-secret settings for one token exchange. Instance
 // lifecycle, provider identity and key rotation state live in controller.go.
 type Config struct {
-	TokenEndpoint      string
-	ClientID           string
-	Audience           string
-	Scope              string
-	AssertionTTL       time.Duration
-	TokenTimeout       time.Duration
-	InsecureSkipVerify bool
+	TokenEndpoint         string
+	ClientID              string
+	Audience              string
+	AssertionAlgorithm    string
+	CertificateThumbprint string
+	Scope                 string
+	AssertionTTL          time.Duration
+	TokenTimeout          time.Duration
+	InsecureSkipVerify    bool
 }
 
 // SecretReader returns current private-key material for an explicit source
@@ -149,30 +179,48 @@ func (m *HTTPMinter) Mint(ctx context.Context, privateKeyPEM string) (Token, err
 	req.Header.Set("Accept", "application/json")
 	response, err := m.http.Do(req)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return Token{}, err
+		if errors.Is(err, context.Canceled) {
+			return Token{}, &TokenEndpointError{Category: "canceled"}
 		}
-		return Token{}, errors.New("token endpoint request failed")
+		if errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err) {
+			return Token{}, &TokenEndpointError{Category: "timeout"}
+		}
+		if isTLSError(err) {
+			return Token{}, &TokenEndpointError{Category: "tls"}
+		}
+		return Token{}, &TokenEndpointError{Category: "network"}
 	}
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, maxTokenResponse+1))
 	if err != nil || len(body) > maxTokenResponse {
-		return Token{}, errors.New("token endpoint response is invalid")
+		return Token{}, &TokenEndpointError{Category: "invalid_response"}
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return Token{}, fmt.Errorf("%w: HTTP status %d", ErrTokenEndpoint, response.StatusCode)
+		return Token{}, &TokenEndpointError{Category: "status", StatusCode: response.StatusCode}
 	}
 	var result struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil || strings.TrimSpace(result.AccessToken) == "" || result.ExpiresIn <= 0 {
-		return Token{}, errors.New("token endpoint returned an invalid success response")
+		return Token{}, &TokenEndpointError{Category: "invalid_response"}
 	}
 	if result.ExpiresIn > int64(maxTokenLifetime/time.Second) {
-		return Token{}, errors.New("token endpoint returned an excessive lifetime")
+		return Token{}, &TokenEndpointError{Category: "invalid_response"}
 	}
 	return Token{AccessToken: result.AccessToken, ExpiresAt: now.Add(time.Duration(result.ExpiresIn) * time.Second)}, nil
+}
+
+func isTimeoutError(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+func isTLSError(err error) bool {
+	var unknownAuthority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var recordHeader tls.RecordHeaderError
+	return errors.As(err, &unknownAuthority) || errors.As(err, &hostname) || errors.As(err, &recordHeader)
 }
 
 func validateConfig(cfg Config) error {
@@ -191,6 +239,23 @@ func validateConfig(cfg Config) error {
 	if cfg.ClientID == "" || cfg.AssertionTTL < 30*time.Second || cfg.AssertionTTL > 10*time.Minute ||
 		cfg.TokenTimeout < 100*time.Millisecond || cfg.TokenTimeout > 30*time.Second {
 		return errors.New("private_key_jwt token configuration is incomplete or out of bounds")
+	}
+	return validateAssertionConfig(cfg.AssertionAlgorithm, cfg.CertificateThumbprint)
+}
+
+func validateAssertionConfig(algorithm, thumbprint string) error {
+	switch algorithm {
+	case "", "RS256":
+		if thumbprint != "" {
+			return errors.New("certificate_thumbprint requires assertion_algorithm PS256")
+		}
+	case "PS256":
+		raw, err := base64.RawURLEncoding.Strict().DecodeString(thumbprint)
+		if err != nil || len(raw) != sha256.Size || base64.RawURLEncoding.EncodeToString(raw) != thumbprint {
+			return errors.New("certificate_thumbprint must be an unpadded base64url SHA-256 certificate thumbprint")
+		}
+	default:
+		return errors.New("assertion_algorithm must be RS256 or PS256")
 	}
 	return nil
 }
@@ -217,7 +282,14 @@ func parseRSAKey(value string) (*rsa.PrivateKey, error) {
 }
 
 func signAssertion(key *rsa.PrivateKey, cfg Config, now time.Time) (string, error) {
+	if err := validateAssertionConfig(cfg.AssertionAlgorithm, cfg.CertificateThumbprint); err != nil {
+		return "", err
+	}
 	header := map[string]string{"alg": "RS256", "typ": "JWT"}
+	if cfg.AssertionAlgorithm == "PS256" {
+		header["alg"] = "PS256"
+		header["x5t#S256"] = cfg.CertificateThumbprint
+	}
 	audience := cfg.Audience
 	if audience == "" {
 		audience = cfg.TokenEndpoint
@@ -234,6 +306,9 @@ func signAssertion(key *rsa.PrivateKey, cfg Config, now time.Time) (string, erro
 		"exp": now.Add(cfg.AssertionTTL).Unix(),
 		"jti": jti,
 	}
+	if cfg.AssertionAlgorithm == "PS256" {
+		claims["nbf"] = now.Unix()
+	}
 	headerJSON, err := json.Marshal(header)
 	if err != nil {
 		return "", ErrKey
@@ -246,7 +321,12 @@ func signAssertion(key *rsa.PrivateKey, cfg Config, now time.Time) (string, erro
 	encodedClaims := base64.RawURLEncoding.EncodeToString(claimsJSON)
 	unsigned := encodedHeader + "." + encodedClaims
 	digest := sha256.Sum256([]byte(unsigned))
-	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	var signature []byte
+	if cfg.AssertionAlgorithm == "PS256" {
+		signature, err = rsa.SignPSS(rand.Reader, key, crypto.SHA256, digest[:], &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: crypto.SHA256})
+	} else {
+		signature, err = rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	}
 	if err != nil {
 		return "", ErrKey
 	}
