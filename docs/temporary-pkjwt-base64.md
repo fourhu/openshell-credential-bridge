@@ -30,7 +30,7 @@ use the unwrapped Vault field; workspace identity requirements remain in force.
 Reads remain fresh and decoding errors are sanitized. Signing behavior is unchanged.
 
 The verified image is copied by the branch-scoped manual Publish job to
-`docker.io/laiks/openshell-credential-bridge:temp-pkjwt-0d80c83aa8a2fb7c6ce390e17275f4b8376095c4`.
+`docker.io/joe4hu/openshell-credential-bridge:temp-pkjwt-0d80c83aa8a2fb7c6ce390e17275f4b8376095c4`.
 It preserves index digest `sha256:040393ed78bb4ba21241e23021c68b8068ee996723800143b3e35599832213ab`,
 linux/amd64 and linux/arm64 images, SBOM and provenance from the public GHCR source.
 No rebuild or stable/release/latest tags are involved. The job refuses to overwrite

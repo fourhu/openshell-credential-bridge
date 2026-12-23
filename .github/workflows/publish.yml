@@ -108,7 +108,7 @@ jobs:
       contents: read
     env:
       SOURCE: ghcr.io/fourhu/openshell-credential-bridge@sha256:040393ed78bb4ba21241e23021c68b8068ee996723800143b3e35599832213ab
-      DESTINATION: docker.io/laiks/openshell-credential-bridge:temp-pkjwt-0d80c83aa8a2fb7c6ce390e17275f4b8376095c4
+      DESTINATION: docker.io/joe4hu/openshell-credential-bridge:temp-pkjwt-0d80c83aa8a2fb7c6ce390e17275f4b8376095c4
       EXPECTED_DIGEST: sha256:040393ed78bb4ba21241e23021c68b8068ee996723800143b3e35599832213ab
     steps:
       - name: Install copy tool
