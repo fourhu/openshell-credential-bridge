@@ -167,7 +167,7 @@ func TestPS256InvalidPrivateKeyLogsNormalizedField(t *testing.T) {
 					if record["msg"] != "private_key_jwt source_read_failed" || record["rpc_code"] != "FailedPrecondition" {
 						t.Fatal(record)
 					}
-				} else if record["msg"] != "private_key_jwt token_exchange_failed" {
+				} else if record["msg"] != "private_key_jwt token_exchange_failed" || record["assertion_algorithm"] != "PS256" || record["trigger"] != "reconcile" {
 					t.Fatal(record)
 				}
 			}

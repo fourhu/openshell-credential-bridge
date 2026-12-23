@@ -637,7 +637,7 @@ func (c *Controller) refreshInstance(ctx context.Context, key instanceKey, state
 	}
 	if _, err := c.ensureToken(ctx, key, true, "reconcile"); err != nil {
 		c.scheduleRetry(key, state, false)
-		c.eventLevel(slog.LevelWarn, "token_refresh_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(start))
+		c.eventAttrs(slog.LevelWarn, "token_refresh_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(start), refreshRetryAttrs(*state, c.now(), err)...)
 		c.record("privatejwt_exchange", "error", time.Since(start))
 		return
 	}
@@ -676,7 +676,7 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, checkSour
 	now := c.now()
 	if !checkSource {
 		if shared, ok := c.sharedOutputFor(identity); ok && shared.token != "" && shared.expiresAt.After(now) {
-			c.loggerOrDiscard().Debug("private_key_jwt token_memory_cache_hit", "workspace", key.workspace, "provider_id", key.providerID, "profile_id", state.contract.ProfileID, "credential_key", key.credentialKey, "trigger", trigger)
+			c.eventAttrs(slog.LevelDebug, "token_memory_cache_hit", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0, append(exchangeAttrs(diagnosticSharedState(state, shared), trigger, now, nil), slog.String("token_action", "reused"), slog.Time("expires_at", shared.expiresAt), slog.Time("next_refresh_at", shared.refreshAt))...)
 			c.applySharedToken(key, state.contract, state.registration, shared, false)
 			return tokenregistry.Value{Token: shared.token, ExpiresAt: shared.expiresAt}, nil
 		}
@@ -695,19 +695,23 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, checkSour
 	if shared, ok := c.sharedOutputFor(identity); ok && shared.sourceDigest == sourceDigest && shared.token != "" && shared.expiresAt.After(now) &&
 		(state.pendingPublish || state.publishedTokenDigest != shared.tokenDigest || !state.publishedExpiresAt.Equal(shared.expiresAt) || now.Before(shared.refreshAt)) {
 		privateKey = ""
-		c.loggerOrDiscard().Debug("private_key_jwt token_memory_cache_hit", "workspace", key.workspace, "provider_id", key.providerID, "profile_id", state.contract.ProfileID, "credential_key", key.credentialKey, "trigger", trigger)
+		c.eventAttrs(slog.LevelDebug, "token_memory_cache_hit", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0, append(exchangeAttrs(diagnosticSharedState(state, shared), trigger, now, nil), slog.String("token_action", "reused"), slog.Time("expires_at", shared.expiresAt), slog.Time("next_refresh_at", shared.refreshAt))...)
 		c.applySharedToken(key, state.contract, state.registration, shared, false)
 		return tokenregistry.Value{Token: shared.token, ExpiresAt: shared.expiresAt}, nil
 	}
 	if sourceDigest != state.sourceDigest && state.sourceDigest != "" {
 		c.eventFingerprint("source_rotated", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, sourceDigest)
 	}
+	exchangeState := state
+	if shared, ok := c.sharedOutputFor(identity); ok {
+		exchangeState = diagnosticSharedState(state, shared)
+	}
 	exchangeStart := c.now()
-	c.eventAttrs(slog.LevelInfo, "token_exchange_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0, slog.String("trigger", trigger))
+	c.eventAttrs(slog.LevelInfo, "token_exchange_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0, exchangeAttrs(exchangeState, trigger, exchangeStart, nil)...)
 	minter, err := c.minterFactory(state.contract)
 	if err != nil {
 		privateKey = ""
-		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), slog.String("trigger", trigger))
+		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), exchangeAttrs(exchangeState, trigger, exchangeStart, err)...)
 		return tokenregistry.Value{}, err
 	}
 	if closer, ok := minter.(interface{ Close() }); ok {
@@ -716,13 +720,13 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, checkSour
 	token, err := minter.Mint(ctx, privateKey)
 	privateKey = ""
 	if err != nil {
-		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), append(sourceFailureAttrs(state.contract, state.registration, "token_exchange", err), slog.String("trigger", trigger))...)
+		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), exchangeAttrs(exchangeState, trigger, exchangeStart, err)...)
 		return tokenregistry.Value{}, err
 	}
 	mintedAt := c.now()
 	if token.AccessToken == "" || !token.ExpiresAt.After(mintedAt) {
 		err := errors.New("private_key_jwt token is empty or expired")
-		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), slog.String("trigger", trigger))
+		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), exchangeAttrs(exchangeState, trigger, exchangeStart, err)...)
 		return tokenregistry.Value{}, err
 	}
 	c.stateMu.Lock()
@@ -741,7 +745,7 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, checkSour
 	if !nextRefresh.After(mintedAt) {
 		nextRefresh = mintedAt.Add(max(time.Nanosecond, token.ExpiresAt.Sub(mintedAt)/2))
 	}
-	c.eventAttrs(slog.LevelInfo, "token_exchange_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, time.Since(exchangeStart), slog.String("trigger", trigger), slog.Time("expires_at", token.ExpiresAt), slog.Time("next_refresh_at", nextRefresh))
+	c.eventAttrs(slog.LevelInfo, "token_exchange_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, time.Since(exchangeStart), append(exchangeAttrs(exchangeState, trigger, exchangeStart, nil), slog.String("token_action", "refreshed"), slog.Time("expires_at", token.ExpiresAt), slog.Time("next_refresh_at", nextRefresh))...)
 	shared := sharedOutput{sourceDigest: sourceDigest, tokenDigest: newTokenDigest, token: token.AccessToken, expiresAt: token.ExpiresAt, refreshAt: nextRefresh}
 	c.setSharedOutput(identity, shared)
 	c.applySharedToken(key, state.contract, state.registration, shared, true)
@@ -788,7 +792,7 @@ func (c *Controller) removeRegistrationInstances(workspace string, registryKey r
 
 func (c *Controller) publishGeneration(ctx context.Context, key instanceKey, state *instance, start time.Time) {
 	publishStart := c.now()
-	c.eventAttrs(slog.LevelInfo, "gateway_generation_publish_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0, slog.String("trigger", "token_refresh"))
+	c.eventAttrs(slog.LevelInfo, "gateway_generation_publish_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0, slog.String("trigger", "token_refresh"), slog.String("delivery_outcome", "started"), slog.String("supervisor_applied_state", "not_observed"))
 	publication, err := publishGeneration(ctx, state.workspace.Gateway, state.target, state.expiresAt)
 	if err != nil {
 		c.scheduleRetry(key, state, true)
@@ -796,7 +800,11 @@ func (c *Controller) publishGeneration(ctx context.Context, key instanceKey, sta
 		if errors.Is(err, gateway.ErrNoDelivery) {
 			name = "gateway_generation_publish_pending"
 		}
-		c.eventAttrs(slog.LevelWarn, name, key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(publishStart), slog.Int64("retry_delay_ms", max(0, state.retryAt.Sub(c.now()).Milliseconds())))
+		outcome := "failed"
+		if errors.Is(err, gateway.ErrNoDelivery) {
+			outcome = "pending"
+		}
+		c.eventAttrs(slog.LevelWarn, name, key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(publishStart), slog.Int64("retry_delay_ms", max(0, state.retryAt.Sub(c.now()).Milliseconds())), slog.Time("retry_at", state.retryAt), slog.String("delivery_outcome", outcome), slog.String("supervisor_applied_state", "not_observed"))
 		c.record("privatejwt_gateway_publish", "error", time.Since(publishStart))
 		return
 	}
@@ -814,7 +822,7 @@ func (c *Controller) publishGeneration(ctx context.Context, key instanceKey, sta
 		}
 	}
 	c.stateMu.Unlock()
-	c.eventAttrs(slog.LevelInfo, "gateway_generation_publish_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, time.Since(start), slog.String("mutation_id", safeMutationID(publication.MutationID)), slog.Uint64("resource_version", publication.ResourceVersion), slog.Int("target_receipts", publication.TargetReceiptCount), slog.Bool("supervisor_applied", false))
+	c.eventAttrs(slog.LevelInfo, "gateway_generation_publish_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, time.Since(start), publicationAttrs(publication)...)
 	c.record("privatejwt_gateway_publish", "success", time.Since(publishStart))
 }
 
@@ -1115,4 +1123,61 @@ func sourceFailureAttrs(contract Contract, registration Registration, stage stri
 		attrs = append(attrs, observe.ReadFailureAttrs(err)...)
 	}
 	return attrs
+}
+
+// exchangeAttrs snapshots existing state only; it never changes refresh decisions.
+func exchangeAttrs(state instance, trigger string, now time.Time, err error) []slog.Attr {
+	attrs := sourceFailureAttrs(state.contract, state.registration, "token_exchange", err)
+	algorithm := state.contract.AssertionAlgorithm
+	if algorithm == "" {
+		algorithm = "RS256"
+	}
+	if algorithm != "RS256" && algorithm != "PS256" {
+		algorithm = "unknown"
+	}
+	oldState := "missing"
+	if state.tokenDigest != "" && !state.expiresAt.IsZero() {
+		oldState = "expired"
+		if state.expiresAt.After(now) {
+			oldState = "valid"
+		}
+	}
+	attrs = append(attrs, slog.String("assertion_algorithm", algorithm), slog.String("trigger", observe.SafeLabel(trigger)), slog.String("old_token_state", oldState))
+	if !state.expiresAt.IsZero() {
+		attrs = append(attrs, slog.Time("prior_expiry", state.expiresAt))
+	}
+	return attrs
+}
+
+func publicationAttrs(publication gateway.Publication) []slog.Attr {
+	targets := make([]gateway.DeliveryTarget, 0, min(len(publication.Targets), gateway.MaxLoggedDeliveryTargets))
+	for _, target := range publication.Targets {
+		if len(targets) >= gateway.MaxLoggedDeliveryTargets {
+			break
+		}
+		target.SandboxID = observe.SafeLabel(target.SandboxID)
+		target.Sandbox = observe.SafeLabel(target.Sandbox)
+		target.ReceiptID = observe.SafeLabel(target.ReceiptID)
+		targets = append(targets, target)
+	}
+	outcome := "not_observed"
+	if publication.MutationID != "" && publication.TargetReceiptCount > 0 {
+		outcome = "accepted"
+	}
+	return []slog.Attr{slog.String("mutation_id", safeMutationID(publication.MutationID)), slog.Uint64("resource_version", publication.ResourceVersion), slog.Int("target_receipts", publication.TargetReceiptCount), slog.Any("delivery_targets", targets), slog.Int("targets_omitted", max(0, publication.TargetReceiptCount-len(targets))), slog.String("delivery_outcome", outcome), slog.Bool("supervisor_applied", false), slog.String("supervisor_applied_state", "not_observed")}
+}
+
+func diagnosticSharedState(state instance, shared sharedOutput) instance {
+	state.tokenDigest = shared.tokenDigest
+	state.expiresAt = shared.expiresAt
+	return state
+}
+func refreshRetryAttrs(state instance, now time.Time, err error) []slog.Attr {
+	attrs := exchangeAttrs(state, "reconcile", now, err)
+	for i := range attrs {
+		if attrs[i].Key == "stage" {
+			attrs[i] = slog.String("stage", "refresh_retry")
+		}
+	}
+	return append(attrs, slog.Time("retry_at", state.retryAt), slog.Int64("retry_delay_ms", max(0, state.retryAt.Sub(now).Milliseconds())))
 }
