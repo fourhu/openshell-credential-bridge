@@ -97,3 +97,60 @@ jobs:
       - name: Remove registry credentials
         if: always()
         run: docker logout docker.io
+
+  fork-temp-pkjwt:
+    name: Temporary fork PKJWT image
+    needs: checks
+    if: github.repository == 'fourhu/openshell-credential-bridge' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/openshell-credential-bridge-24/pkjwt-temp-base64'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/fourhu/openshell-credential-bridge
+      DOCKER_BUILD_RECORD_UPLOAD: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+        with:
+          cache-image: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          cache-binary: false
+      - name: Authenticate to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Build temporary image
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          tags: ghcr.io/fourhu/openshell-credential-bridge:temp-pkjwt-${{ github.sha }}
+          build-args: |
+            VERSION=temporary-pkjwt-${{ github.sha }}
+            REVISION=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/fourhu/openshell-credential-bridge
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: mode=max
+          sbom: true
+      - name: Verify and summarize image
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE@$DIGEST" | tee /tmp/image-manifests.txt
+          {
+            printf 'Temporary image: `%s:temp-pkjwt-%s`\n\n' "$IMAGE" "$GITHUB_SHA"
+            printf 'Digest: `%s`\n\n' "$DIGEST"
+            cat /tmp/image-manifests.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove registry credentials
+        if: always()
+        run: docker logout ghcr.io
