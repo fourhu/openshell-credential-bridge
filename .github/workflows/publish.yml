@@ -98,33 +98,59 @@ jobs:
         if: always()
         run: docker logout docker.io
 
-  fork-temp-pkjwt:
-    name: Temporary fork PKJWT image
+  fork-pkjwt-lifecycle:
+    name: Publish exact PKJWT lifecycle diagnostics to Docker Hub
     needs: checks
-    if: github.repository == 'fourhu/openshell-credential-bridge' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/openshell-credential-bridge-24/pkjwt-temp-base64'
+    if: github.repository == 'fourhu/openshell-credential-bridge' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/openshell-credential-bridge-24/ship-pkjwt-lifecycle'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
-      packages: write
     env:
-      IMAGE: ghcr.io/fourhu/openshell-credential-bridge
+      IMAGE: docker.io/joe4hu/openshell-credential-bridge
+      TAG: dev-f157598add16
+      RUNTIME_SHA: f157598add16a999510f74abdce9f79e28d13efd
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: f157598add16a999510f74abdce9f79e28d13efd
           persist-credentials: false
+      - name: Verify exact runtime checkout
+        id: version
+        run: |
+          test "$(git rev-parse HEAD)" = "$RUNTIME_SHA"
+          git diff --exit-code
+          echo "runtime_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$(cat VERSION)-dev.${RUNTIME_SHA::12}" >> "$GITHUB_OUTPUT"
+          printf 'Verified runtime checkout: %s\n' "$RUNTIME_SHA"
+      - name: Install registry inspection tool
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends skopeo
+      - name: Refuse an existing immutable tag
+        run: |
+          set -euo pipefail
+          if skopeo inspect --no-creds --raw "docker://$IMAGE:$TAG" > "$RUNNER_TEMP/existing-index.json" 2> "$RUNNER_TEMP/inspect-error"; then
+            echo 'Immutable destination already exists; refusing overwrite.' >&2
+            sha256sum "$RUNNER_TEMP/existing-index.json"
+            exit 1
+          elif ! grep -Eiq 'manifest unknown|manifest_unknown' "$RUNNER_TEMP/inspect-error"; then
+            cat "$RUNNER_TEMP/inspect-error" >&2
+            exit 1
+          fi
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
         with:
           cache-image: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
           cache-binary: false
-      - name: Authenticate to GHCR
+      - name: Authenticate only to Docker Hub
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-      - name: Build temporary image
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          test -n "$DOCKERHUB_USERNAME" && test -n "$DOCKERHUB_TOKEN"
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+      - name: Build and push exact runtime for both platforms
         id: image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
@@ -132,25 +158,36 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           pull: true
-          tags: ghcr.io/fourhu/openshell-credential-bridge:temp-pkjwt-${{ github.sha }}
+          tags: docker.io/joe4hu/openshell-credential-bridge:dev-f157598add16
           build-args: |
-            VERSION=temporary-pkjwt-${{ github.sha }}
-            REVISION=${{ github.sha }}
+            VERSION=${{ steps.version.outputs.version }}
+            REVISION=f157598add16a999510f74abdce9f79e28d13efd
           labels: |
             org.opencontainers.image.source=https://github.com/fourhu/openshell-credential-bridge
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=f157598add16a999510f74abdce9f79e28d13efd
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
           provenance: mode=max
           sbom: true
-      - name: Verify and summarize image
+      - name: Verify public digest and platforms
         env:
-          DIGEST: ${{ steps.image.outputs.digest }}
+          EXPECTED_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
-          docker buildx imagetools inspect "$IMAGE@$DIGEST" | tee /tmp/image-manifests.txt
+          set -euo pipefail
+          skopeo inspect --no-creds --raw "docker://$IMAGE:$TAG" > "$RUNNER_TEMP/published-index.json"
+          actual="sha256:$(sha256sum "$RUNNER_TEMP/published-index.json" | cut -d ' ' -f1)"
+          test "$actual" = "$EXPECTED_DIGEST"
+          jq -e '.manifests | any(.platform.os == "linux" and .platform.architecture == "amd64") and any(.platform.os == "linux" and .platform.architecture == "arm64")' "$RUNNER_TEMP/published-index.json"
+          for arch in amd64 arm64; do
+            revision="$(skopeo inspect --no-creds --override-os linux --override-arch "$arch" "docker://$IMAGE:$TAG" --format '{{ index .Labels "org.opencontainers.image.revision" }}')"
+            test "$revision" = "$RUNTIME_SHA"
+            printf 'Verified linux/%s revision %s\n' "$arch" "$revision"
+          done
           {
-            printf 'Temporary image: `%s:temp-pkjwt-%s`\n\n' "$IMAGE" "$GITHUB_SHA"
-            printf 'Digest: `%s`\n\n' "$DIGEST"
-            cat /tmp/image-manifests.txt
+            printf 'Image: `%s:%s`\n\n' "$IMAGE" "$TAG"
+            printf 'Digest: `%s`\n\n' "$actual"
+            printf 'Runtime SHA: `%s`\n\nWorkflow SHA: `%s`\n\n' "$RUNTIME_SHA" "$GITHUB_SHA"
+            jq '.manifests | map({digest, platform})' "$RUNNER_TEMP/published-index.json"
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Remove registry credentials
+      - name: Remove Docker Hub credentials
         if: always()
-        run: docker logout ghcr.io
+        run: docker logout docker.io
