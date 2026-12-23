@@ -108,13 +108,13 @@ jobs:
       contents: read
     env:
       IMAGE: docker.io/joe4hu/openshell-credential-bridge
-      TAG: dev-f157598add16
-      RUNTIME_SHA: f157598add16a999510f74abdce9f79e28d13efd
+      TAG: dev-808f101642f0
+      RUNTIME_SHA: 808f101642f0d4783492d7a63b442b294e9f3d39
       DOCKER_BUILD_RECORD_UPLOAD: 'false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: f157598add16a999510f74abdce9f79e28d13efd
+          ref: 808f101642f0d4783492d7a63b442b294e9f3d39
           persist-credentials: false
       - name: Verify exact runtime checkout
         id: version
@@ -158,13 +158,13 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           pull: true
-          tags: docker.io/joe4hu/openshell-credential-bridge:dev-f157598add16
+          tags: docker.io/joe4hu/openshell-credential-bridge:dev-808f101642f0
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
-            REVISION=f157598add16a999510f74abdce9f79e28d13efd
+            REVISION=808f101642f0d4783492d7a63b442b294e9f3d39
           labels: |
             org.opencontainers.image.source=https://github.com/fourhu/openshell-credential-bridge
-            org.opencontainers.image.revision=f157598add16a999510f74abdce9f79e28d13efd
+            org.opencontainers.image.revision=808f101642f0d4783492d7a63b442b294e9f3d39
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
           provenance: mode=max
           sbom: true
