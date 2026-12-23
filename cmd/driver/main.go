@@ -474,6 +474,10 @@ type privateJWTReader struct {
 }
 
 func (r privateJWTReader) Read(ctx context.Context, workspace, sourceMode, locator string) (string, error) {
+	locator, transform, splitErr := hcv.SplitPrivateKey(locator)
+	if splitErr != nil {
+		return "", splitErr
+	}
 	var (
 		ref backend.Reference
 		err error
@@ -517,7 +521,7 @@ func (r privateJWTReader) Read(ctx context.Context, workspace, sourceMode, locat
 	if len(values) != 1 || values[0] == "" {
 		return "", errors.New("private_key_jwt source reference returned no value")
 	}
-	return values[0], nil
+	return transform.Apply(values[0])
 }
 
 // idEnsurer adapts the identity manager to the tenants package's interface

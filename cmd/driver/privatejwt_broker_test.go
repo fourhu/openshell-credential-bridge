@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"sync"
 	"testing"
 
@@ -62,6 +63,35 @@ func TestPrivateJWTUpstreamBrokerRouting(t *testing.T) {
 				got, err := r.Read(ctx, "team-a", "vault", ref)
 				if err != nil || got != want {
 					t.Fatalf("fresh source: %q %v", got, err)
+				}
+			}
+			for _, encoding := range []struct {
+				name string
+				enc  *base64.Encoding
+			}{{"base64", base64.StdEncoding}, {"base64url", base64.RawURLEncoding}} {
+				id.mu.Lock()
+				id.value = encoding.enc.EncodeToString([]byte("encoded PEM fixture"))
+				id.mu.Unlock()
+				wrapped := "hcv:secret/data/team-a/key#" + encoding.name + "(pem)"
+				got, err := r.Read(ctx, "team-a", "vault", wrapped)
+				if err != nil || got != "encoded PEM fixture" {
+					t.Fatalf("encoded read: %v", err)
+				}
+				for _, ws := range []string{"", "unknown", "team-b"} {
+					if _, err := r.Read(ctx, ws, "vault", wrapped); err == nil {
+						t.Fatal("encoded unknown owner allowed")
+					}
+				}
+				if !policy {
+					if _, err := r.Read(ctx, "team-a", "vault", "hcv:secret/data/team-a/key#"+encoding.name+"(other)"); err == nil {
+						t.Fatal("encoded unmapped field allowed")
+					}
+				}
+				id.mu.Lock()
+				id.value = "!invalid!"
+				id.mu.Unlock()
+				if _, err := r.Read(ctx, "team-a", "vault", wrapped); err == nil {
+					t.Fatal("invalid encoding allowed")
 				}
 			}
 			if !policy {
