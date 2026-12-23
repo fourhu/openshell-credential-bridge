@@ -1098,11 +1098,9 @@ func errorCategory(err error) string {
 }
 
 func sourceFailureAttrs(contract Contract, registration Registration, stage string, err error) []slog.Attr {
-	field := "redacted"
+	var ref backend.Reference
 	if plain, _, parseErr := hcv.SplitPrivateKey(registration.PrivateKeyRef); parseErr == nil {
-		if ref, parseErr := hcv.ParseReference(plain); parseErr == nil {
-			field = observe.SafeLabel(ref.Key)
-		}
+		ref, _ = hcv.ParseReference(plain)
 	}
 	if errors.Is(err, ErrKey) {
 		stage = "key_parse"
@@ -1111,7 +1109,8 @@ func sourceFailureAttrs(contract Contract, registration Registration, stage stri
 	if mode != "vault" && mode != "files" {
 		mode = "unknown"
 	}
-	attrs := []slog.Attr{slog.String("stage", stage), slog.String("source_mode", mode), slog.String("credential_name", observe.SafeLabel(contract.CredentialName)), slog.String("field", field)}
+	attrs := []slog.Attr{slog.String("stage", stage), slog.String("source_mode", mode), slog.String("credential_name", observe.SafeLabel(contract.CredentialName))}
+	attrs = append(attrs, observe.ReferenceAttrs(ref, false)...)
 	if stage == "source_read" {
 		attrs = append(attrs, observe.ReadFailureAttrs(err)...)
 	}

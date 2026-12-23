@@ -3,6 +3,7 @@ package observe
 import (
 	"errors"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/backend"
+	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/hcv"
 	"log/slog"
 )
 
@@ -41,4 +42,26 @@ func ReadFailureAttrs(err error) []slog.Attr {
 		attrs = append(attrs, slog.Int("http_status", status))
 	}
 	return attrs
+}
+
+// ReferenceAttrs emits only canonical, bounded locator metadata, never values.
+// Batch callers must use candidate names: a batch error does not identify a field.
+func ReferenceAttrs(ref backend.Reference, candidate bool) []slog.Attr {
+	mount, path, field := "redacted", "redacted", "redacted"
+	if parsed, err := hcv.ParseReference("hcv:" + ref.Mount + "/data/" + ref.Path + "#" + ref.Key); err == nil && parsed == ref {
+		if len(ref.Mount) <= 128 {
+			mount = ref.Mount
+		}
+		if len(ref.Path) <= 1024 {
+			path = ref.Path
+		}
+		if len(ref.Key) <= 128 {
+			field = ref.Key
+		}
+	}
+	prefix := ""
+	if candidate {
+		prefix = "candidate_"
+	}
+	return []slog.Attr{slog.String(prefix+"mount", mount), slog.String(prefix+"logical_path", path), slog.String(prefix+"field", field)}
 }

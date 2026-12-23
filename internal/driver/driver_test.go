@@ -354,7 +354,7 @@ func TestOrdinaryResolveFailureDiagnostics(t *testing.T) {
 			if missing {
 				return map[string]any{"other": "TOKEN-CANARY"}, nil
 			}
-			return nil, backend.WithReadStatus(fmt.Errorf("TOKEN-CANARY: %w", backend.ErrNotFound), 404)
+			return nil, backend.WithReadStatus(fmt.Errorf("https://invalid.example/?token=TOKEN-CANARY: %w", fmt.Errorf("PEM-TOKEN-CANARY: %w", backend.ErrNotFound)), 404)
 		}), "", cache.Options{})
 		if err != nil {
 			t.Fatal(err)
@@ -362,20 +362,21 @@ func TestOrdinaryResolveFailureDiagnostics(t *testing.T) {
 		d := testDriver(t, r, true)
 		d.options.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
 		d.options.MemoryTokens = tokenregistry.New()
-		req := stored(t, d, "TOKEN", "hcv:secret/data/team/a#pat")
-		if _, err := d.ResolveCredentials(t.Context(), &pb.ResolveCredentialsRequest{Credentials: []*pb.ResolveCredentialRequest{req}}); status.Code(err) != codes.NotFound {
+		req := stored(t, d, "TOKEN", "hcv:secret/data/team/a/service.principal#base64(access.token)")
+		sibling := stored(t, d, "SIBLING", "hcv:secret/data/team/b/another.doc#sibling.key")
+		if _, err := d.ResolveCredentials(t.Context(), &pb.ResolveCredentialsRequest{Credentials: []*pb.ResolveCredentialRequest{req, sibling}}); status.Code(err) != codes.NotFound {
 			t.Fatal(err)
 		}
 		reason := "document_not_found"
 		if missing {
 			reason = "field_missing"
 		}
-		for _, want := range []string{`"stage":"ordinary_hcv_read"`, `"memory_binding":"unmatched"`, `"candidate_field":"pat"`, `"read_reason":"` + reason + `"`} {
+		for _, want := range []string{`"stage":"ordinary_hcv_read"`, `"memory_binding":"unmatched"`, `"level":"WARN"`, `"candidate_mount":"secret"`, `"candidate_logical_path":"team/a/service.principal"`, `"candidate_field":"access.token"`, `"candidate_field":"sibling.key"`, `"batch_size":2`, `"read_reason":"` + reason + `"`} {
 			if !strings.Contains(logs.String(), want) {
 				t.Fatal(logs.String())
 			}
 		}
-		for _, secret := range []string{"TOKEN-CANARY", "hcv:", "team/a"} {
+		for _, secret := range []string{"TOKEN-CANARY", "PEM-TOKEN-CANARY", "hcv:", "https://invalid.example", `"field":`, `"logical_path":`} {
 			if strings.Contains(logs.String(), secret) {
 				t.Fatal("sensitive diagnostic")
 			}

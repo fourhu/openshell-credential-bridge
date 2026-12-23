@@ -368,7 +368,8 @@ func (d *Driver) ResolveCredentials(ctx context.Context, req *pb.ResolveCredenti
 			if d.options.Logger != nil {
 				for i, at := range b.indices {
 					owner := queries[at].owner
-					attrs := []slog.Attr{slog.String("stage", "ordinary_hcv_read"), slog.String("memory_binding", "unmatched"), slog.String("workspace", observe.SafeLabel(workspace)), slog.String("provider_id", observe.SafeLabel(owner.ProviderID)), slog.String("provider_name", observe.SafeLabel(owner.Provider)), slog.String("credential_key", observe.SafeLabel(owner.CredentialKey)), slog.String("candidate_field", observe.SafeLabel(b.refs[i].Key)), slog.Int("batch_size", len(b.refs))}
+					attrs := []slog.Attr{slog.String("stage", "ordinary_hcv_read"), slog.String("memory_binding", "unmatched"), slog.String("workspace", observe.SafeLabel(workspace)), slog.String("provider_id", observe.SafeLabel(owner.ProviderID)), slog.String("provider_name", observe.SafeLabel(owner.Provider)), slog.String("credential_key", observe.SafeLabel(owner.CredentialKey)), slog.Int("batch_size", len(b.refs))}
+					attrs = append(attrs, observe.ReferenceAttrs(b.refs[i], true)...)
 					attrs = append(attrs, observe.ReadFailureAttrs(err)...)
 					d.options.Logger.LogAttrs(ctx, slog.LevelWarn, "credential HCV resolve failed", attrs...)
 				}
