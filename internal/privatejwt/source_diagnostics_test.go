@@ -3,6 +3,8 @@ package privatejwt
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	datamodel "github.com/AIAgentRuntime/openshell-credential-bridge/gen/datamodel/v1"
@@ -27,7 +29,11 @@ func (r diagnosticDocumentReader) Read(context.Context, string, string) (map[str
 type diagnosticKeyReader struct{ resolver *cache.Resolver }
 
 func (r diagnosticKeyReader) Read(ctx context.Context, _, _, locator string) (string, error) {
-	ref, err := hcv.ParseReference(locator)
+	plain, transform, err := hcv.SplitPrivateKey(locator)
+	if err != nil {
+		return "", err
+	}
+	ref, err := hcv.ParseReference(plain)
 	if err != nil {
 		return "", err
 	}
@@ -35,7 +41,7 @@ func (r diagnosticKeyReader) Read(ctx context.Context, _, _, locator string) (st
 	if err != nil {
 		return "", err
 	}
-	return values[0], nil
+	return transform.Apply(values[0])
 }
 func TestSourceFailureDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
@@ -113,5 +119,69 @@ func TestSourceDiagnosticUnwrapsExplicitTransforms(t *testing.T) {
 				t.Fatalf("unsafe diagnostic: %s", out)
 			}
 		}
+	}
+}
+
+// Exercise the real PS256 key parser rather than simulating ErrKey.
+func TestPS256InvalidPrivateKeyLogsNormalizedField(t *testing.T) {
+	secret := "-----BEGIN PRIVATE KEY-----\nPRIVATE-KEY-VALUE-CANARY\n-----END PRIVATE KEY-----\n"
+	for _, tc := range []struct{ name, selector, value, stage, category string }{
+		{"raw", "ado_key.key", secret, "key_parse", "invalid_key"},
+		{"base64", "base64(ado_key.key)", base64.StdEncoding.EncodeToString([]byte(secret)), "key_parse", "invalid_key"},
+		{"base64url", "base64url(ado_key.key)", base64.RawURLEncoding.EncodeToString([]byte(secret)), "key_parse", "invalid_key"},
+		{"malformedBase64", "base64(ado_key.key)", "!ENCODED-VALUE-CANARY!", "source_read", "FailedPrecondition"},
+		{"malformedBase64url", "base64url(ado_key.key)", "!ENCODED-VALUE-CANARY!", "source_read", "FailedPrecondition"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			resolver, err := cache.New(diagnosticDocumentReader{data: map[string]any{"ado_key.key": tc.value}}, "", cache.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			g := &fakeControllerGateway{providers: []*datamodel.Provider{testProvider("provider-1", "entra-provider")}, profile: testProfile()}
+			g.profile.Annotations[credentialAnnotation("access_token", "private_key_ref")] = "hcv:kv/team/data/entra/service.principal#" + tc.selector
+			g.profile.Annotations[credentialAnnotation("access_token", "assertion_algorithm")] = "PS256"
+			g.profile.Annotations[credentialAnnotation("access_token", "certificate_thumbprint")] = base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+			c, err := NewController(nil, []Workspace{{Name: "team-a", PollInterval: time.Minute, Gateway: g}}, diagnosticKeyReader{resolver}, nil, slog.New(slog.NewJSONHandler(&logs, nil)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.reconcileWorkspace(t.Context(), c.workspaces[0])
+			decoder := json.NewDecoder(strings.NewReader(logs.String()))
+			found := false
+			for decoder.More() {
+				var record map[string]any
+				if err := decoder.Decode(&record); err != nil {
+					t.Fatal(err)
+				}
+				if record["stage"] != tc.stage {
+					continue
+				}
+				found = true
+				for key, want := range map[string]any{"level": "WARN", "error_category": tc.category, "mount": "kv/team", "logical_path": "entra/service.principal", "field": "ado_key.key", "source_mode": "vault", "credential_name": "access_token", "provider_id": "provider-1", "profile_id": "profile"} {
+					if record[key] != want {
+						t.Fatalf("wrong %s: %v", key, record)
+					}
+				}
+				if tc.stage == "source_read" {
+					if record["msg"] != "private_key_jwt source_read_failed" || record["rpc_code"] != "FailedPrecondition" {
+						t.Fatal(record)
+					}
+				} else if record["msg"] != "private_key_jwt token_exchange_failed" {
+					t.Fatal(record)
+				}
+			}
+			if !found {
+				t.Fatal("no key diagnostic")
+			}
+			for _, forbidden := range []string{secret, tc.value, "PRIVATE-KEY-VALUE-CANARY", "ENCODED-VALUE-CANARY", "BEGIN PRIVATE KEY", "hcv:", "base64(", "base64url("} {
+				if strings.Contains(logs.String(), forbidden) {
+					t.Fatal("secret or raw locator leaked")
+				}
+			}
+			if tc.stage == "source_read" && strings.Contains(logs.String(), `"stage":"key_parse"`) {
+				t.Fatal("decoding failure mislabeled as PEM failure")
+			}
+		})
 	}
 }
