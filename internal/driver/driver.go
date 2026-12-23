@@ -14,6 +14,7 @@ import (
 	ext "github.com/AIAgentRuntime/openshell-credential-bridge/gen/extension/v1"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/backend"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/crypto"
+	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/observe"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/storage"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/tokenregistry"
 	"google.golang.org/grpc/codes"
@@ -364,6 +365,15 @@ func (d *Driver) ResolveCredentials(ctx context.Context, req *pb.ResolveCredenti
 		b := batches[workspace]
 		values, err := d.resolverFor(workspace).Resolve(ctx, b.refs)
 		if err != nil {
+			if d.options.Logger != nil {
+				for i, at := range b.indices {
+					owner := queries[at].owner
+					attrs := []slog.Attr{slog.String("stage", "ordinary_hcv_read"), slog.String("memory_binding", "unmatched"), slog.String("workspace", observe.SafeLabel(workspace)), slog.String("provider_id", observe.SafeLabel(owner.ProviderID)), slog.String("provider_name", observe.SafeLabel(owner.Provider)), slog.String("credential_key", observe.SafeLabel(owner.CredentialKey)), slog.String("candidate_field", observe.SafeLabel(b.refs[i].Key)), slog.Int("batch_size", len(b.refs))}
+					attrs = append(attrs, observe.ReadFailureAttrs(err)...)
+					d.options.Logger.LogAttrs(ctx, slog.LevelWarn, "credential HCV resolve failed", attrs...)
+				}
+			}
+
 			return nil, rpcError(err)
 		}
 		for i, at := range b.indices {

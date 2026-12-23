@@ -16,6 +16,7 @@ import (
 	openshell "github.com/AIAgentRuntime/openshell-credential-bridge/gen/openshell/v1"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/backend"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/gateway"
+	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/hcv"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/observe"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/tokenregistry"
 	"google.golang.org/grpc/codes"
@@ -685,7 +686,7 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, checkSour
 	c.event("source_read_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0)
 	privateKey, err := c.reader.Read(ctx, key.workspace, state.registration.SourceMode, state.registration.PrivateKeyRef)
 	if err != nil {
-		c.eventLevel(slog.LevelWarn, "source_read_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(sourceStart))
+		c.eventAttrs(slog.LevelWarn, "source_read_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(sourceStart), sourceFailureAttrs(state.contract, state.registration, "source_read", err)...)
 		return tokenregistry.Value{}, err
 	}
 	c.event("source_read_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, time.Since(sourceStart))
@@ -715,7 +716,7 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, checkSour
 	token, err := minter.Mint(ctx, privateKey)
 	privateKey = ""
 	if err != nil {
-		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), slog.String("trigger", trigger))
+		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), append(sourceFailureAttrs(state.contract, state.registration, "token_exchange", err), slog.String("trigger", trigger))...)
 		return tokenregistry.Value{}, err
 	}
 	mintedAt := c.now()
@@ -941,10 +942,17 @@ func (c *Controller) eventLevel(level slog.Level, name, workspace, providerID, p
 
 func (c *Controller) eventAttrs(level slog.Level, name, workspace, providerID, providerName, credentialKey, registrationID string, err error, elapsed time.Duration, extra ...slog.Attr) {
 	sourceMode := c.sourceModeForRegistrationID(registrationID)
+	for i, attr := range extra {
+		if attr.Key == "source_mode" {
+			sourceMode = attr.Value.String()
+			extra = append(extra[:i], extra[i+1:]...)
+			break
+		}
+	}
 	attrs := []slog.Attr{
-		slog.String("workspace", workspace), slog.String("provider_id", providerID),
-		slog.String("provider_name", providerName), slog.String("credential_key", credentialKey),
-		slog.String("profile_id", registrationID), slog.String("source_mode", sourceMode),
+		slog.String("workspace", observe.SafeLabel(workspace)), slog.String("provider_id", observe.SafeLabel(providerID)),
+		slog.String("provider_name", observe.SafeLabel(providerName)), slog.String("credential_key", observe.SafeLabel(credentialKey)),
+		slog.String("profile_id", observe.SafeLabel(registrationID)), slog.String("source_mode", sourceMode),
 		slog.Int64("duration_ms", elapsed.Milliseconds()),
 	}
 	if err != nil {
@@ -1087,4 +1095,25 @@ func errorCategory(err error) string {
 		return code.String()
 	}
 	return "operation_failed"
+}
+
+func sourceFailureAttrs(contract Contract, registration Registration, stage string, err error) []slog.Attr {
+	field := "redacted"
+	if plain, _, parseErr := hcv.SplitPrivateKey(registration.PrivateKeyRef); parseErr == nil {
+		if ref, parseErr := hcv.ParseReference(plain); parseErr == nil {
+			field = observe.SafeLabel(ref.Key)
+		}
+	}
+	if errors.Is(err, ErrKey) {
+		stage = "key_parse"
+	}
+	mode := registration.SourceMode
+	if mode != "vault" && mode != "files" {
+		mode = "unknown"
+	}
+	attrs := []slog.Attr{slog.String("stage", stage), slog.String("source_mode", mode), slog.String("credential_name", observe.SafeLabel(contract.CredentialName)), slog.String("field", field)}
+	if stage == "source_read" {
+		attrs = append(attrs, observe.ReadFailureAttrs(err)...)
+	}
+	return attrs
 }
