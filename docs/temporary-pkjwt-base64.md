@@ -29,9 +29,9 @@ and distinct from the underlying source field. Mapping and prefix authorization
 use the unwrapped Vault field; workspace identity requirements remain in force.
 Reads remain fresh and decoding errors are sanitized. Signing behavior is unchanged.
 
-Dispatch Publish on `openshell-credential-bridge-24/pkjwt-temp-base64` in the fourhu
-fork. The separate manual job publishes only
-`ghcr.io/fourhu/openshell-credential-bridge:temp-pkjwt-<full-commit-sha>` for
-linux/amd64 and linux/arm64. Pin use to its digest from the Actions summary.
-A private GHCR package requires a pull identity with read:packages; this workflow
-does not change package visibility or publish stable/release/latest tags.
+The verified image is copied by the branch-scoped manual Publish job to
+`docker.io/laiks/openshell-credential-bridge:temp-pkjwt-0d80c83aa8a2fb7c6ce390e17275f4b8376095c4`.
+It preserves index digest `sha256:040393ed78bb4ba21241e23021c68b8068ee996723800143b3e35599832213ab`,
+linux/amd64 and linux/arm64 images, SBOM and provenance from the public GHCR source.
+No rebuild or stable/release/latest tags are involved. The job refuses to overwrite
+a destination tag with a different digest and verifies anonymous access after copy.

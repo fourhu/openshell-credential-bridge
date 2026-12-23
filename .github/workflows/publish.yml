@@ -20,6 +20,7 @@ env:
 jobs:
   checks:
     name: Checks
+    if: ${{ !(github.repository == 'fourhu/openshell-credential-bridge' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/openshell-credential-bridge-24/pkjwt-temp-base64') }}
     permissions:
       contents: read
     uses: ./.github/workflows/checks.yml
@@ -99,58 +100,59 @@ jobs:
         run: docker logout docker.io
 
   fork-temp-pkjwt:
-    name: Temporary fork PKJWT image
-    needs: checks
+    name: Copy verified temporary PKJWT image to Docker Hub
     if: github.repository == 'fourhu/openshell-credential-bridge' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/openshell-credential-bridge-24/pkjwt-temp-base64'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
-      packages: write
     env:
-      IMAGE: ghcr.io/fourhu/openshell-credential-bridge
-      DOCKER_BUILD_RECORD_UPLOAD: 'false'
+      SOURCE: ghcr.io/fourhu/openshell-credential-bridge@sha256:040393ed78bb4ba21241e23021c68b8068ee996723800143b3e35599832213ab
+      DESTINATION: docker.io/laiks/openshell-credential-bridge:temp-pkjwt-0d80c83aa8a2fb7c6ce390e17275f4b8376095c4
+      EXPECTED_DIGEST: sha256:040393ed78bb4ba21241e23021c68b8068ee996723800143b3e35599832213ab
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
-        with:
-          cache-image: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
-        with:
-          cache-binary: false
-      - name: Authenticate to GHCR
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-      - name: Build temporary image
-        id: image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          pull: true
-          tags: ghcr.io/fourhu/openshell-credential-bridge:temp-pkjwt-${{ github.sha }}
-          build-args: |
-            VERSION=temporary-pkjwt-${{ github.sha }}
-            REVISION=${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/fourhu/openshell-credential-bridge
-            org.opencontainers.image.revision=${{ github.sha }}
-          provenance: mode=max
-          sbom: true
-      - name: Verify and summarize image
-        env:
-          DIGEST: ${{ steps.image.outputs.digest }}
+      - name: Install copy tool
         run: |
-          docker buildx imagetools inspect "$IMAGE@$DIGEST" | tee /tmp/image-manifests.txt
+          sudo apt-get update && sudo apt-get install --yes --no-install-recommends skopeo
+          echo "REGISTRY_AUTH_FILE=$RUNNER_TEMP/pkjwt-registry-auth.json" >> "$GITHUB_ENV"
+      - name: Authenticate to configured Docker Hub target
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          test -n "$DOCKERHUB_USERNAME" && test -n "$DOCKERHUB_TOKEN"
+          printf '%s' "$DOCKERHUB_TOKEN" | skopeo login --username "$DOCKERHUB_USERNAME" --password-stdin docker.io
+      - name: Check destination and copy exact index
+        run: |
+          set -euo pipefail
+          if skopeo inspect --raw "docker://$DESTINATION" > "$RUNNER_TEMP/destination.json" 2> "$RUNNER_TEMP/inspect-error"; then
+            actual="sha256:$(sha256sum "$RUNNER_TEMP/destination.json" | cut -d ' ' -f1)"
+            if [[ "$actual" != "$EXPECTED_DIGEST" ]]; then
+              echo 'Destination exists with a different digest; refusing overwrite.' >&2
+              exit 1
+            fi
+            echo 'Destination already contains the exact index.'
+          elif grep -Eiq 'manifest unknown|manifest_unknown' "$RUNNER_TEMP/inspect-error"; then
+            skopeo copy --all --preserve-digests "docker://$SOURCE" "docker://$DESTINATION"
+          else
+            cat "$RUNNER_TEMP/inspect-error" >&2
+            exit 1
+          fi
+      - name: Verify public index and platform manifests
+        run: |
+          set -euo pipefail
+          skopeo inspect --no-creds --raw "docker://$DESTINATION" > "$RUNNER_TEMP/published.json"
+          actual="sha256:$(sha256sum "$RUNNER_TEMP/published.json" | cut -d ' ' -f1)"
+          test "$actual" = "$EXPECTED_DIGEST"
+          jq -e '.manifests | any(.platform.os == "linux" and .platform.architecture == "amd64") and any(.platform.os == "linux" and .platform.architecture == "arm64")' "$RUNNER_TEMP/published.json"
+          for arch in amd64 arm64; do
+            skopeo inspect --no-creds --override-os linux --override-arch "$arch" "docker://$DESTINATION" --format '{{.Digest}} {{.Os}}/{{.Architecture}}'
+          done
           {
-            printf 'Temporary image: `%s:temp-pkjwt-%s`\n\n' "$IMAGE" "$GITHUB_SHA"
-            printf 'Digest: `%s`\n\n' "$DIGEST"
-            cat /tmp/image-manifests.txt
+            printf 'Temporary Docker Hub image: `%s`\n\n' "$DESTINATION"
+            printf 'Exact preserved index: `%s`\n\n' "$actual"
+            jq '.manifests | map({digest, platform, annotations})' "$RUNNER_TEMP/published.json"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Remove registry credentials
         if: always()
-        run: docker logout ghcr.io
+        run: rm -f "$REGISTRY_AUTH_FILE"
