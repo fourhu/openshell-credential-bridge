@@ -6,8 +6,9 @@ import (
 )
 
 const (
-	TypeManaged   = "bridge.credential.gateway-encrypted"
-	TypeReference = "bridge.credential.hcv-reference"
+	TypeManaged        = "bridge.credential.gateway-encrypted"
+	TypeReference      = "bridge.credential.hcv-reference"
+	TypeTokenReference = "bridge.credential.token-reference"
 )
 
 var (

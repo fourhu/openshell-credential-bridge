@@ -364,7 +364,7 @@ func (c *Controller) reconcileProvider(ctx context.Context, ws string, listed *m
 }
 func target(p *model.Provider, key string) gateway.Target {
 	m := p.GetMetadata()
-	return gateway.Target{Workspace: m.GetWorkspace(), ProviderID: m.GetId(), ProviderName: m.GetName(), ProviderType: p.GetType(), CredentialKey: key}
+	return gateway.Target{Workspace: m.GetWorkspace(), ProviderID: m.GetId(), ProviderName: m.GetName(), ProviderType: p.GetType(), ProfileWorkspace: p.GetProfileWorkspace(), CredentialKey: key}
 }
 
 // snapshotCurrent requires mu. A callback can replace/remove an observation or

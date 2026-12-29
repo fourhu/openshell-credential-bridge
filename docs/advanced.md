@@ -76,12 +76,21 @@ retry. Successful exchanges include expiry, next-refresh time, trigger, and
 latency; HTTP failures are classified as TLS, timeout, network, status, or
 invalid response without logging status bodies. Gateway acceptance is not a
 claim that Supervisor has already applied the environment. Memory-token cache
-hits are `debug`; resolve failures are `warn` with workspace/provider/profile/
-credential and a sanitized request ID. Logs never contain PEMs, tokens, JWTs,
+hits are `debug`; refresh failures are `warn` with workspace/provider/profile/
+credential and a sanitized request ID. An unregistered token handle logs
+`error` with the owner, sanitized request ID and `error_category=binding_unavailable`. Logs never contain PEMs, tokens, JWTs,
 Bearer values, complete `hcv:` locators, request forms, URLs with query/userinfo,
 or upstream response bodies.
 
 Use the [Helm example](../charts/openshell-credential-bridge/examples/privatejwt-values.yaml) together with the [sample provider profile](../charts/openshell-credential-bridge/examples/privatejwt-profile.yaml).
+After importing the Profile, create a Provider using the exact two
+`access_token_ref` values declared in that Profile.
+
+```sh
+openshell provider create --workspace team-a --name billing --type billing-oidc \
+  --credential 'ACCESS_TOKEN=billing-api-token' \
+  --credential 'BILLING_TOKEN=billing-service-token'
+```
 
 For the Helm chart, set `gatewayClient.existingSecret` to a dedicated Secret with
 `tls.crt` and `tls.key`, and set `gateway.fsGroup` to the Bridge's nonroot-readable
@@ -120,7 +129,7 @@ in profile `annotations` under prefix `openshell.ai/credential-bridge/v1/`:
 | --- | --- |
 | `credentials.<name>.kind` | Must be `private_jwt_refresh` to opt in |
 | `credentials.<name>.private_key_ref` | `hcv:` locator for the signing key |
-| `credentials.<name>.access_token_ref` | Stable `hcv:` identity for the in-memory registry |
+| `credentials.<name>.access_token_ref` | Required exact [token reference](refresh.md#token-references). No default. |
 | `credentials.<name>.client_id` | OAuth client id |
 | `credentials.<name>.audience` | Optional; defaults to `refresh.token_url` |
 | `credentials.<name>.assertion_algorithm` | Optional; `RS256` (default) or `PS256` |
@@ -135,8 +144,7 @@ certificate to the application's **Certificates & secrets > Certificates** and
 keep its matching RSA private key (at least 2048 bits, PKCS#1 or PKCS#8 PEM) in
 the explicitly selected workspace Broker Vault role. Vault Transit is not used.
 Set these per-credential annotations (replace `access_token` with the credential
-name), alongside the existing `kind`, `client_id`, `private_key_ref`, and
-`access_token_ref` annotations:
+name), alongside the existing `kind`, `client_id` and `private_key_ref` annotations.
 
 ```yaml
 annotations:
@@ -180,10 +188,9 @@ overlap protection for short tokens. Warm tokens do not poll signing keys.
 Deadline and publication retries wake the same internal scheduler; lazy minting
 also wakes it without waiting for the next discovery. A failed expired HCV read
 never falls back to a stale value. Public source/provider polling knobs are
-removed and rejected. See the [refresh contract](refresh.md). `access_token_ref` is the stable hcv identity for
-the in-memory registry; Bridge does not rewrite it. On a cache miss or after restart, the registry refreshes the token
-synchronously; a locator not owned by a registered synthetic output is an ordinary HCV read
-and still requires the same live workspace Broker identity and Vault ACLs. Each changed token is held transiently, installed in the owner-bound
+removed and rejected. See the [refresh contract](refresh.md). On a cache miss or
+after restart, a registered binding can refresh its token synchronously.
+Each changed token is held transiently, installed in the owner-bound
 in-memory registry, and published through CAS `UpdateProvider` using only expiry
 and a random, non-secret controller-owned delivery-generation nonce. Source-change
 fingerprints stay internal and are never logged, metered, sent to Gateway, or

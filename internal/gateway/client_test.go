@@ -41,6 +41,11 @@ type fakeOpenShell struct {
 	updates           []*openshell.UpdateProviderRequest
 	listRequests      []*openshell.ListProvidersRequest
 	authValues        []string
+	profilePage1      []*openshell.ProviderProfile
+	profilePage2      []*openshell.ProviderProfile
+	profileNext       string
+	profileFailPage   string
+	profileListError  error
 }
 
 func (f *fakeOpenShell) ListProviders(ctx context.Context, req *openshell.ListProvidersRequest) (*openshell.ListProvidersResponse, error) {
@@ -62,6 +67,22 @@ func (f *fakeOpenShell) ListProviders(ctx context.Context, req *openshell.ListPr
 		return nil, ctx.Err()
 	}
 	return &openshell.ListProvidersResponse{Providers: []*datamodel.Provider{proto.Clone(f.provider).(*datamodel.Provider)}}, nil
+}
+
+func (f *fakeOpenShell) ListProviderProfiles(ctx context.Context, req *openshell.ListProviderProfilesRequest) (*openshell.ListProviderProfilesResponse, error) {
+	f.recordAuth(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.profileListError != nil && req.GetPageToken() == f.profileFailPage {
+		return nil, f.profileListError
+	}
+	if req.GetPageToken() == "" && f.profileNext != "" {
+		return &openshell.ListProviderProfilesResponse{Profiles: f.profilePage1, NextPageToken: f.profileNext}, nil
+	}
+	if req.GetPageToken() == f.profileNext {
+		return &openshell.ListProviderProfilesResponse{Profiles: f.profilePage2}, nil
+	}
+	return &openshell.ListProviderProfilesResponse{Profiles: f.profilePage1}, nil
 }
 
 func (f *fakeOpenShell) GetProvider(ctx context.Context, _ *openshell.GetProviderRequest) (*openshell.ProviderResponse, error) {
@@ -146,8 +167,8 @@ func startFakeGatewayWithTimeout(t *testing.T, fake *fakeOpenShell, timeout time
 	server := grpc.NewServer()
 	openshell.RegisterOpenShellServer(server, fake)
 	go func() { _ = server.Serve(listener) }()
-	conn, err := grpc.DialContext(context.Background(), "bufnet", grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
-		return listener.Dial()
+	conn, err := grpc.NewClient("passthrough:///bufnet", grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+		return listener.DialContext(ctx)
 	}), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		server.Stop()
@@ -178,6 +199,23 @@ func baseFake() *fakeOpenShell {
 		Type:        "profile",
 		Credentials: map[string]string{"ACCESS_TOKEN": "<redacted>"},
 	}}
+}
+
+func TestClientListProviderProfilesRequiresCompletePages(t *testing.T) {
+	first := &openshell.ProviderProfile{Id: "one"}
+	second := &openshell.ProviderProfile{Id: "two"}
+	fake := &fakeOpenShell{provider: &datamodel.Provider{Metadata: &datamodel.ObjectMeta{Name: "app", Workspace: "team-a"}}, profilePage1: []*openshell.ProviderProfile{first}, profilePage2: []*openshell.ProviderProfile{second}, profileNext: "page-2"}
+	client, cleanup := startFakeGateway(t, fake)
+	defer cleanup()
+	got, err := client.ListProviderProfiles(context.Background(), "team-a")
+	if err != nil || len(got) != 2 || got[0].GetId() != "one" || got[1].GetId() != "two" {
+		t.Fatalf("incomplete list: %v %+v", err, got)
+	}
+	fake.profileListError = status.Error(codes.Unavailable, "page failed")
+	fake.profileFailPage = "page-2"
+	if _, err := client.ListProviderProfiles(context.Background(), "team-a"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("partial list treated as success: %v", err)
+	}
 }
 
 func TestClientListProvidersUsesAllWorkspacesAndNoAuthorization(t *testing.T) {
@@ -406,9 +444,18 @@ func TestPublicationExtractsOnlyBoundedScopedTargetMetadata(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		response.TargetReceipts = append(response.TargetReceipts, &openshell.ProviderMutationReceipt{ReceiptId: fmt.Sprintf("receipt-%d", i), MutationId: "mutation-1", Provider: target.ProviderName, Workspace: target.Workspace, Desired: &openshell.ProviderDesiredIdentity{SandboxId: fmt.Sprintf("sandbox-id-%d", i), Sandbox: fmt.Sprintf("sandbox-%d", i), ProviderId: target.ProviderID, ProviderResourceVersion: 8, ProviderEnvRevision: 4, ConfigRevision: 3, PolicyHash: "POLICY-SECRET-CANARY", AttachmentEpoch: "UNUSED-SECRET-CANARY"}})
 	}
+	tracked := target
+	tracked.TrackReadiness = true
+	all, err := publicationFromResponse(tracked, 7, response)
+	if err != nil || len(all.Targets) != 20 {
+		t.Fatalf("readiness tracking lost targets beyond the log limit: %v", err)
+	}
 	response.TargetReceipts[1].ReceiptId = "https://unsafe.example/?token=SECRET-CANARY"
 	response.TargetReceipts[1].Desired.Sandbox = "name\nSECRET-CANARY"
 	response.TargetReceipts[2].Workspace = "foreign-workspace"
+	if _, err := publicationFromResponse(tracked, 7, response); !errors.Is(err, ErrUncertain) {
+		t.Fatal("accepted incomplete receipt identities")
+	}
 	publication, err := publicationFromResponse(target, 7, response)
 	if err != nil {
 		t.Fatal(err)

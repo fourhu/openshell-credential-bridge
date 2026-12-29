@@ -29,7 +29,7 @@ vault:
     jitter: 0.2
 
 gatewayClient:
-  # -- Required for positive broker.checkInterval or privateKeyJWT.enabled.
+  # -- Required for background checks, privateKeyJWT or kubernetesLogin.
   # Use the local Gateway HTTPS authority for ordinary HCV checks.
   target: https://127.0.0.1:8080
   # -- Existing Secret containing the Gateway client certificate and key.
@@ -52,6 +52,10 @@ gatewayClient:
   serverName: openshell-gateway
   # -- Per-RPC timeout and initial connection timeout.
   timeout: 5s
+
+kubernetesLogin:
+  # -- Discover LDAP-backed Kubernetes logins from external ProviderProfile credentials.
+  enabled: false
 
 privateKeyJWT:
   # -- Enable Gateway-discovered private_key_jwt refresh. Parameters come from

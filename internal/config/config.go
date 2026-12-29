@@ -21,13 +21,14 @@ import (
 
 // Config contains only deployment configuration, never Vault credentials.
 type Config struct {
-	Broker        Broker              `yaml:"broker"`
-	Tenant        Tenant              `yaml:"tenant"`
-	Vault         Vault               `yaml:"vault"`
-	Server        Server              `yaml:"server"`
-	Storage       Storage             `yaml:"storage"`
-	Gateway       GatewayClientConfig `yaml:"gateway"`
-	PrivateKeyJWT PrivateKeyJWTConfig `yaml:"privateKeyJWT"`
+	Broker          Broker                `yaml:"broker"`
+	Tenant          Tenant                `yaml:"tenant"`
+	Vault           Vault                 `yaml:"vault"`
+	Server          Server                `yaml:"server"`
+	Storage         Storage               `yaml:"storage"`
+	Gateway         GatewayClientConfig   `yaml:"gateway"`
+	PrivateKeyJWT   PrivateKeyJWTConfig   `yaml:"privateKeyJWT"`
+	KubernetesLogin KubernetesLoginConfig `yaml:"kubernetesLogin"`
 }
 
 // GatewayClientConfig describes the one-to-one local Gateway control-plane
@@ -49,6 +50,11 @@ type PrivateKeyJWTConfig struct {
 	Enabled                  bool   `yaml:"enabled"`
 	GatewayCredentialDriver  string `yaml:"gatewayCredentialDriver"`
 	GatewayCredentialRuntime bool   `yaml:"gatewayCredentialRuntime"`
+}
+
+// KubernetesLoginConfig enables discovery. All cluster settings live in Profiles.
+type KubernetesLoginConfig struct {
+	Enabled bool `yaml:"enabled"`
 }
 
 type Vault struct {
@@ -206,12 +212,19 @@ func (c *Config) Validate() error {
 	if id := c.Storage.Encryption.KEKID; len(id) > 64 || !safePath(id) || strings.Contains(id, "/") {
 		return errors.New("storage.encryption.kekId must be a nonempty key identifier")
 	}
-	return c.validatePrivateKeyJWTBoundary()
+	return c.validateRefreshBoundary()
 }
 
-func (c Config) validatePrivateKeyJWTBoundary() error {
-	if !c.PrivateKeyJWT.Enabled && c.Broker.CheckInterval == 0 {
+func (c Config) TokenRefreshEnabled() bool {
+	return c.PrivateKeyJWT.Enabled || c.KubernetesLogin.Enabled
+}
+
+func (c Config) validateRefreshBoundary() error {
+	if !c.TokenRefreshEnabled() && c.Broker.CheckInterval == 0 {
 		return nil
+	}
+	if c.KubernetesLogin.Enabled && !c.Broker.Enabled {
+		return errors.New("kubernetesLogin requires a workspace Vault broker")
 	}
 	if c.PrivateKeyJWT.Enabled && !c.Broker.Enabled {
 		return errors.New("privateKeyJWT requires a workspace Vault broker")

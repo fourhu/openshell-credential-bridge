@@ -32,8 +32,9 @@ const (
 )
 
 type registrationKey struct {
-	profileID      string
-	registrationID string
+	profileID        string
+	profileWorkspace string
+	registrationID   string
 }
 
 // Registration binds one reusable Bridge registration to Vault references.
@@ -66,7 +67,7 @@ type Gateway interface {
 	PublishGeneration(context.Context, gateway.Target, time.Time) error
 }
 
-// Reader resolves an authorized private-key reference for a workspace and source mode.
+// Reader resolves a workspace-authorized signing key or login password.
 type Reader interface {
 	Read(context.Context, string, string, string) (string, error)
 }
@@ -91,14 +92,15 @@ type instanceKey struct {
 }
 
 type outputKey struct {
-	workspace   string
-	profileID   string
-	fingerprint string
-	reference   string
+	workspace        string
+	profileID        string
+	profileWorkspace string
+	fingerprint      string
+	reference        string
 }
 
 func identityKey(workspace string, contract Contract, registration Registration) outputKey {
-	return outputKey{workspace: workspace, profileID: contract.ProfileID, fingerprint: contract.Fingerprint, reference: registration.AccessTokenRef}
+	return outputKey{workspace: workspace, profileID: contract.ProfileID, profileWorkspace: contract.ProfileWorkspace, fingerprint: contract.Fingerprint, reference: registration.AccessTokenRef}
 }
 
 func bindingChanged(current, next instance) bool {
@@ -108,22 +110,36 @@ func bindingChanged(current, next instance) bool {
 		current.contract.CredentialName != next.contract.CredentialName
 }
 
+// outputRefs contains only the declared bytes. No prefix or credential-name
+// alias may keep an old handle bound after access_token_ref changes.
+func (r Registration) outputRefs() []string {
+	return []string{r.AccessTokenRef}
+}
+
 func (c *Controller) registerBindings(key instanceKey, inst instance) error {
 	refresh := func(ctx context.Context) (tokenregistry.Value, error) {
 		return c.ensureToken(ctx, key, false, "memory_resolve")
 	}
 	for _, envVar := range credentialKeys(inst.contract) {
 		owner := tokenregistry.Owner{Workspace: key.workspace, ProviderID: key.providerID, Provider: inst.target.ProviderName, CredentialKey: envVar}
-		if err := c.tokens.Register(owner, inst.contract.ProfileID, inst.contract.Fingerprint, inst.registration.AccessTokenRef, refresh); err != nil {
-			return err
+		for _, ref := range inst.registration.outputRefs() {
+			if err := c.tokens.Register(owner, inst.contract.ProfileID, inst.contract.Fingerprint, ref, refresh); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 func (c *Controller) unregisterBindings(key instanceKey, inst instance) {
+	if inst.stopObservation != nil {
+		inst.stopObservation()
+	}
 	for _, envVar := range credentialKeys(inst.contract) {
-		c.tokens.Unregister(tokenregistry.Owner{Workspace: key.workspace, ProviderID: key.providerID, Provider: inst.target.ProviderName, CredentialKey: envVar}, inst.registration.AccessTokenRef)
+		owner := tokenregistry.Owner{Workspace: key.workspace, ProviderID: key.providerID, Provider: inst.target.ProviderName, CredentialKey: envVar}
+		for _, ref := range inst.registration.outputRefs() {
+			c.tokens.Unregister(owner, ref)
+		}
 	}
 }
 
@@ -138,11 +154,20 @@ func credentialKeys(contract Contract) []string {
 }
 
 type sharedOutput struct {
-	sourceDigest string
-	tokenDigest  string
-	token        string
-	expiresAt    time.Time
-	refreshAt    time.Time
+	sourceDigest  string
+	tokenDigest   string
+	token         string
+	expiresAt     time.Time
+	refreshAt     time.Time
+	sourceCheckAt time.Time
+}
+
+// Kubernetes passwords can rotate well before the token's refresh window.
+func (s sharedOutput) nextCheck() time.Time {
+	if !s.sourceCheckAt.IsZero() && s.sourceCheckAt.Before(s.refreshAt) {
+		return s.sourceCheckAt
+	}
+	return s.refreshAt
 }
 
 type instance struct {
@@ -159,30 +184,35 @@ type instance struct {
 	retryAt              time.Time
 	retryInterval        time.Duration
 	retryPublication     bool
+	stopObservation      context.CancelFunc
 }
 
 // Controller reconciles Gateway-discovered profile instances. Runtime state is
 // deliberately process memory only; no token, assertion, PEM, or registration
 // state is written to Bridge storage.
 type Controller struct {
-	registrations   map[registrationKey]Registration
-	workspaces      []Workspace
-	gateway         Gateway
-	defaultSource   string
-	wake            chan struct{}
-	knownWorkspaces map[string]struct{}
-	reader          Reader
-	tokens          *tokenregistry.Registry
-	logger          *slog.Logger
-	observer        *observe.Observer
-	minterFactory   func(Contract) (Minter, error)
-	now             func() time.Time
-	retryJitter     func(time.Duration) time.Duration
+	disableJWT       bool
+	enableKubernetes bool
+	registrations    map[registrationKey]Registration
+	workspaces       []Workspace
+	gateway          Gateway
+	defaultSource    string
+	wake             chan struct{}
+	knownWorkspaces  map[string]struct{}
+	reader           Reader
+	tokens           *tokenregistry.Registry
+	logger           *slog.Logger
+	observer         *observe.Observer
+	minterFactory    func(Contract) (Minter, error)
+	now              func() time.Time
+	retryJitter      func(time.Duration) time.Duration
 
 	workspaceLocksMu sync.Mutex
 	workspaceLocks   map[string]*sync.Mutex
 	outputLocksMu    sync.Mutex
 	outputLocks      map[outputKey]*sync.Mutex
+	observations     sync.WaitGroup
+	statusSlots      chan struct{}
 	stateMu          sync.Mutex
 	instances        map[instanceKey]*instance
 	sharedOutputs    map[outputKey]sharedOutput
@@ -258,6 +288,7 @@ func NewControllerWithRegistry(registrations []Registration, workspaces []Worksp
 				InsecureSkipVerify:    contract.InsecureSkipVerify,
 			}, nil)
 		},
+		statusSlots:    make(chan struct{}, 4),
 		wake:           make(chan struct{}, 1),
 		now:            time.Now,
 		retryJitter:    jitterRetry,
@@ -292,17 +323,18 @@ func NewControllerWithGateway(client Gateway, reader Reader, defaultSource strin
 // Run performs an immediate startup rescan, then bounded polling until ctx is
 // canceled. A failed reconcile is retained as in-memory state and retried.
 func (c *Controller) Run(ctx context.Context) {
+	defer c.observations.Wait()
 	mode := "workspace"
 	if c.gateway != nil {
 		mode = "all_workspaces"
 	}
-	c.loggerOrDiscard().Info("private_key_jwt controller_started", "mode", mode, "workspace_count", len(c.workspaces), "provider_poll_interval_ms", defaultProviderPollInterval.Milliseconds(), "default_source", c.defaultSource)
+	c.loggerOrDiscard().Info(c.controllerLabel()+" controller_started", "mode", mode, "workspace_count", len(c.workspaces), "provider_poll_interval_ms", defaultProviderPollInterval.Milliseconds(), "default_source", c.defaultSource)
 	if c.gateway != nil {
 		c.runAllWorkspaces(ctx)
 		return
 	}
 	if len(c.workspaces) == 0 {
-		c.loggerOrDiscard().Warn("private_key_jwt controller_no_workspaces")
+		c.loggerOrDiscard().Warn(c.controllerLabel() + " controller_no_workspaces")
 		return
 	}
 	var workers sync.WaitGroup
@@ -337,13 +369,13 @@ func (c *Controller) runAllWorkspaces(ctx context.Context) {
 				if backoff > gatewayRetryMax {
 					backoff = gatewayRetryMax
 				}
-				c.loggerOrDiscard().Warn("private_key_jwt gateway_reconcile_retry", "error_category", errorCategory(err), "retry_delay_ms", delay.Milliseconds())
+				c.loggerOrDiscard().Warn(c.controllerLabel()+" gateway_reconcile_retry", "error_category", errorCategory(err), "retry_delay_ms", delay.Milliseconds())
 				// Retain existing bindings on an incomplete discovery. Publication still
 				// uses the Gateway's owner/driver/refresh-ownership preflight and CAS checks.
 				c.refreshKnownInstances(ctx, "")
 			} else {
 				backoff = gatewayRetryMin
-				c.loggerOrDiscard().Debug("private_key_jwt gateway_reconcile_succeeded")
+				c.loggerOrDiscard().Debug(c.controllerLabel() + " gateway_reconcile_succeeded")
 			}
 			nextDiscovery = c.now().Add(delay)
 		} else {
@@ -370,7 +402,7 @@ func (c *Controller) nextWorkDelay(discovery time.Time, workspace string) time.D
 		if !state.retryAt.IsZero() && now.Before(state.retryAt) {
 			due = state.retryAt
 		} else if shared, ok := c.sharedOutputs[identityKey(key.workspace, state.contract, state.registration)]; ok && shared.token != "" && shared.expiresAt.After(now) && !state.pendingPublish && state.tokenDigest == state.publishedTokenDigest && state.expiresAt.Equal(state.publishedExpiresAt) {
-			due = shared.refreshAt
+			due = shared.nextCheck()
 		}
 		if due.Before(next) {
 			next = due
@@ -467,7 +499,13 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 	lock.Lock()
 	defer lock.Unlock()
 	start := c.now()
-	contracts := make(map[string][]Contract)
+	profiles, haveCatalog, listErr := visibleProfiles(ctx, workspace.Gateway, workspace.Name)
+	if listErr != nil {
+		c.eventLevel(slog.LevelWarn, "profile_discovery_failed", workspace.Name, "", "", "", "", listErr, 0)
+		return
+	}
+	contracts := make(map[profileIdentity][]Contract)
+	unavailable := make(map[string]*datamodel.Provider)
 	registrationContracts := make(map[registrationKey]string)
 	conflicts := make(map[registrationKey]bool)
 	unmanagedProfiles := 0
@@ -481,21 +519,40 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 		if metadata == nil || metadata.GetId() == "" || metadata.GetWorkspace() != workspace.Name || provider.GetType() == "" {
 			continue
 		}
-		_, ok := contracts[provider.GetType()]
+		origin := provider.GetProfileWorkspace()
+		if origin != "" && origin != workspace.Name {
+			c.eventLevel(slog.LevelWarn, "profile_discovery_failed", workspace.Name, metadata.GetId(), metadata.GetName(), "", provider.GetType(), errors.New("cross-workspace provider profile rejected"), 0)
+			continue
+		}
+		profileKey := profileIdentity{id: provider.GetType(), workspace: origin}
+		_, ok := contracts[profileKey]
 		if !ok {
-			profile, profileErr := workspace.Gateway.GetProviderProfile(ctx, workspace.Name, provider.GetType())
+			var profile *openshell.ProviderProfile
+			var profileErr error
+			if haveCatalog {
+				profile, profileErr = selectProviderProfile(profiles, provider.GetType(), origin)
+			} else {
+				profile, profileErr = workspace.Gateway.GetProviderProfile(ctx, workspace.Name, provider.GetType())
+				if profileErr == nil {
+					profile, profileErr = selectProviderProfile([]*openshell.ProviderProfile{profile}, provider.GetType(), origin)
+				}
+			}
 			if profileErr != nil {
+				switch status.Code(profileErr) {
+				case codes.DeadlineExceeded, codes.Unavailable, codes.ResourceExhausted:
+					unavailable[metadata.GetId()] = provider
+				}
 				c.eventLevel(slog.LevelWarn, "profile_discovery_failed", workspace.Name, metadata.GetId(), metadata.GetName(), "", provider.GetType(), profileErr, 0)
 				continue
 			}
-			parsed, rejected := ParseContracts(profile)
+			parsed, rejected := parseContracts(profile, !c.disableJWT, c.enableKubernetes)
 			for _, profileErr := range rejected {
 				c.eventLevel(slog.LevelWarn, "profile_opt_in_invalid", workspace.Name, metadata.GetId(), metadata.GetName(), "", provider.GetType(), profileErr, 0)
 			}
 			if len(parsed) == 0 {
 				if len(rejected) == 0 {
 					unmanagedProfiles++
-					c.loggerOrDiscard().Debug("private_key_jwt profile_unmanaged", "workspace", workspace.Name, "provider_id", metadata.GetId(), "profile_id", provider.GetType())
+					c.loggerOrDiscard().Debug(c.controllerLabel()+" profile_unmanaged", "workspace", workspace.Name, "provider_id", metadata.GetId(), "profile_id", provider.GetType())
 				}
 				continue
 			}
@@ -503,11 +560,18 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 				c.eventAttrs(slog.LevelWarn, "profile_opt_in_invalid", workspace.Name, metadata.GetId(), metadata.GetName(), "", provider.GetType(), errors.New("provider type does not match returned profile ID"), 0, slog.String("field", "profile_id"))
 				continue
 			}
-			contracts[provider.GetType()] = parsed
-			c.loggerOrDiscard().Info("private_key_jwt profile_discovered", "workspace", workspace.Name, "provider_id", metadata.GetId(), "profile_id", provider.GetType(), "managed_credentials", len(parsed))
+			for i := range parsed {
+				parsed[i].ProfileWorkspace = origin
+				if origin != "" {
+					digest := sha256.Sum256([]byte(origin + "\x00" + parsed[i].Fingerprint))
+					parsed[i].Fingerprint = hex.EncodeToString(digest[:])
+				}
+			}
+			contracts[profileKey] = parsed
+			c.loggerOrDiscard().Info(parsed[0].label()+" profile_discovered", "workspace", workspace.Name, "provider_id", metadata.GetId(), "profile_id", provider.GetType(), "managed_credentials", len(parsed))
 		}
-		for _, contract := range contracts[provider.GetType()] {
-			registryKey := registrationKey{profileID: contract.ProfileID, registrationID: contract.CredentialName}
+		for _, contract := range contracts[profileKey] {
+			registryKey := registrationKey{profileID: contract.ProfileID, profileWorkspace: origin, registrationID: contract.CredentialName}
 			registration := registrationFromContract(contract, c.defaultSource)
 			if previous, ok := registrationContracts[registryKey]; ok && previous != contract.Fingerprint {
 				conflicts[registryKey] = true
@@ -521,7 +585,7 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 			key := instanceKey{workspace: workspace.Name, providerID: metadata.GetId(), credentialKey: contract.CredentialName}
 			pending = append(pending, pendingInstance{key: key, inst: instance{workspace: workspace, target: gateway.Target{
 				Workspace: workspace.Name, ProviderID: metadata.GetId(), ProviderName: metadata.GetName(),
-				ProviderType: provider.GetType(), CredentialKey: contract.CredentialKey,
+				ProviderType: provider.GetType(), ProfileWorkspace: origin, CredentialKey: contract.CredentialKey, TrackReadiness: contract.KubernetesLogin != nil,
 			}, contract: contract, registration: registration}})
 		}
 	}
@@ -536,6 +600,12 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 			continue
 		}
 		next, ok := desired[key]
+		// A transient Profile read failure is not a removal. Preserve only
+		// bindings whose workspace, Provider ID, name and type still match.
+		if p := unavailable[key.providerID]; !ok && p != nil && current.contract.KubernetesLogin != nil &&
+			p.GetType() == current.target.ProviderType && p.GetProfileWorkspace() == current.contract.ProfileWorkspace && p.GetMetadata().GetName() == current.target.ProviderName {
+			continue
+		}
 		if !ok || bindingChanged(*current, next) {
 			c.unregisterBindings(key, *current)
 			delete(c.sharedOutputs, identityKey(key.workspace, current.contract, current.registration))
@@ -553,7 +623,7 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 			c.instances[item.key] = &installed
 			c.event("instance_discovered", item.key.workspace, item.key.providerID, item.key.providerID, item.key.credentialKey, item.inst.contract.ProfileID, nil, 0)
 			if item.inst.contract.InsecureSkipVerify {
-				c.loggerOrDiscard().Warn("private_key_jwt token endpoint TLS verification is disabled", "profile_id", item.inst.contract.ProfileID, "credential_name", item.inst.contract.CredentialName, "risk", "man-in-the-middle")
+				c.loggerOrDiscard().Warn(item.inst.contract.label()+" token endpoint TLS verification is disabled", "profile_id", item.inst.contract.ProfileID, "credential_name", item.inst.contract.CredentialName, "risk", "man-in-the-middle")
 			}
 		} else {
 			current.workspace = item.inst.workspace
@@ -602,7 +672,7 @@ func (c *Controller) reconcileWorkspaceProviders(ctx context.Context, workspace 
 	c.pruneSharedOutputs(workspace.Name)
 	c.eventSummary(workspace.Name, len(providers), active, removed, time.Since(start))
 	if unmanagedProfiles > 0 {
-		c.loggerOrDiscard().Debug("private_key_jwt profile_unmanaged_summary", "workspace", workspace.Name, "count", unmanagedProfiles)
+		c.loggerOrDiscard().Debug(c.controllerLabel()+" profile_unmanaged_summary", "workspace", workspace.Name, "count", unmanagedProfiles)
 	}
 	c.record("privatejwt_reconcile", "success", time.Since(start))
 }
@@ -619,6 +689,7 @@ func publishGeneration(ctx context.Context, client Gateway, target gateway.Targe
 func (c *Controller) listProviders(ctx context.Context, client Gateway) ([]*datamodel.Provider, error) {
 	var all []*datamodel.Provider
 	page := ""
+	seen := make(map[string]struct{})
 	for {
 		providers, next, err := client.ListProviders(ctx, page)
 		if err != nil {
@@ -628,6 +699,10 @@ func (c *Controller) listProviders(ctx context.Context, client Gateway) ([]*data
 		if next == "" {
 			return all, nil
 		}
+		if _, duplicate := seen[next]; duplicate || len(seen) >= 1000 {
+			return nil, status.Error(codes.Unavailable, "Gateway provider list did not advance or is incomplete")
+		}
+		seen[next] = struct{}{}
 		page = next
 	}
 }
@@ -692,7 +767,7 @@ func (c *Controller) refreshInstance(ctx context.Context, key instanceKey, state
 		return
 	}
 	if shared, ok := c.sharedOutputFor(identityKey(key.workspace, state.contract, state.registration)); ok &&
-		shared.token != "" && shared.expiresAt.After(now) && now.Before(shared.refreshAt) &&
+		shared.token != "" && shared.expiresAt.After(now) && now.Before(shared.nextCheck()) &&
 		!state.pendingPublish && state.tokenDigest == shared.tokenDigest && state.tokenDigest == state.publishedTokenDigest && state.expiresAt.Equal(shared.expiresAt) && state.expiresAt.Equal(state.publishedExpiresAt) {
 		return
 	}
@@ -735,24 +810,32 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, proactive
 	state := *current
 	c.stateMu.Unlock()
 	now := c.now()
-	if shared, ok := c.sharedOutputFor(identity); ok && shared.token != "" && shared.expiresAt.After(now) &&
-		(!proactive || now.Before(shared.refreshAt) || state.pendingPublish || state.publishedTokenDigest != shared.tokenDigest || !state.publishedExpiresAt.Equal(shared.expiresAt)) {
+	shared, present := c.sharedOutputFor(identity)
+	warm := present && shared.token != "" && shared.expiresAt.After(now)
+	// An outstanding publication must not postpone a due proactive refresh.
+	if warm && (!proactive || now.Before(shared.nextCheck())) {
 		c.eventAttrs(slog.LevelDebug, "token_memory_cache_hit", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0, append(exchangeAttrs(diagnosticSharedState(state, shared), trigger, now, nil), slog.String("token_action", "reused"), slog.Time("expires_at", shared.expiresAt), slog.Time("next_refresh_at", shared.refreshAt))...)
 		c.applySharedToken(key, state.contract, state.registration, shared, false)
 		return tokenregistry.Value{Token: shared.token, ExpiresAt: shared.expiresAt}, nil
 	}
 
-	// Only a cold/expired/due token reads a signing key. The reader always uses
-	// strict fresh workspace Broker authorization, independently of request TTL.
+	// A scheduled Kubernetes source check uses the same fresh snapshot as
+	// an exchange. Never read a second time between comparison and login.
 	sourceStart := c.now()
 	c.event("source_read_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0)
-	privateKey, err := c.reader.Read(ctx, key.workspace, state.registration.SourceMode, state.registration.PrivateKeyRef)
+	source, err := c.readSource(ctx, key.workspace, state)
 	if err != nil {
 		c.eventAttrs(slog.LevelWarn, "source_read_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(sourceStart), sourceFailureAttrs(state.contract, state.registration, "source_read", err)...)
 		return tokenregistry.Value{}, err
 	}
 	c.event("source_read_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, time.Since(sourceStart))
-	sourceDigest := digest(privateKey)
+	sourceDigest := digest(source)
+	if warm && state.contract.KubernetesLogin != nil && sourceDigest == shared.sourceDigest && c.now().Before(shared.refreshAt) {
+		shared.sourceCheckAt = c.now().Add(defaultProviderPollInterval)
+		c.setSharedOutput(identity, shared)
+		c.applySharedToken(key, state.contract, state.registration, shared, true)
+		return tokenregistry.Value{Token: shared.token, ExpiresAt: shared.expiresAt}, nil
+	}
 	if sourceDigest != state.sourceDigest && state.sourceDigest != "" {
 		c.eventFingerprint("source_rotated", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, sourceDigest)
 	}
@@ -762,7 +845,12 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, proactive
 	}
 	exchangeStart := c.now()
 	c.eventAttrs(slog.LevelInfo, "token_exchange_started", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, 0, exchangeAttrs(exchangeState, trigger, exchangeStart, nil)...)
-	minter, err := c.minterFactory(state.contract)
+	var minter Minter
+	if login := state.contract.KubernetesLogin; login != nil {
+		minter = kubernetesMinter{login: *login, now: c.now}
+	} else {
+		minter, err = c.minterFactory(state.contract)
+	}
 	if err != nil {
 		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), exchangeAttrs(exchangeState, trigger, exchangeStart, err)...)
 		return tokenregistry.Value{}, err
@@ -770,7 +858,7 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, proactive
 	if closer, ok := minter.(interface{ Close() }); ok {
 		defer closer.Close()
 	}
-	token, err := minter.Mint(ctx, privateKey)
+	token, err := minter.Mint(ctx, source)
 	if err != nil {
 		c.eventAttrs(slog.LevelWarn, "token_exchange_failed", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, err, time.Since(exchangeStart), exchangeAttrs(exchangeState, trigger, exchangeStart, err)...)
 		return tokenregistry.Value{}, err
@@ -798,14 +886,19 @@ func (c *Controller) ensureToken(ctx context.Context, key instanceKey, proactive
 		nextRefresh = mintedAt.Add(max(time.Nanosecond, token.ExpiresAt.Sub(mintedAt)/2))
 	}
 	c.eventAttrs(slog.LevelInfo, "token_exchange_succeeded", key.workspace, key.providerID, state.target.ProviderName, key.credentialKey, state.contract.ProfileID, nil, time.Since(exchangeStart), append(exchangeAttrs(exchangeState, trigger, exchangeStart, nil), slog.String("token_action", "refreshed"), slog.Time("expires_at", token.ExpiresAt), slog.Time("next_refresh_at", nextRefresh))...)
-	shared := sharedOutput{sourceDigest: sourceDigest, tokenDigest: newTokenDigest, token: token.AccessToken, expiresAt: token.ExpiresAt, refreshAt: nextRefresh}
+	shared = sharedOutput{sourceDigest: sourceDigest, tokenDigest: newTokenDigest, token: token.AccessToken, expiresAt: token.ExpiresAt, refreshAt: nextRefresh}
+	if state.contract.KubernetesLogin != nil {
+		shared.sourceCheckAt = mintedAt.Add(defaultProviderPollInterval)
+	}
 	c.setSharedOutput(identity, shared)
 	c.applySharedToken(key, state.contract, state.registration, shared, true)
 	return tokenregistry.Value{Token: token.AccessToken, ExpiresAt: token.ExpiresAt}, nil
 }
 
 func (c *Controller) applySharedToken(key instanceKey, contract Contract, registration Registration, shared sharedOutput, resetRetry bool) {
-	c.tokens.SetForProfile(key.workspace, contract.ProfileID, contract.Fingerprint, registration.AccessTokenRef, shared.token, shared.expiresAt)
+	for _, ref := range registration.outputRefs() {
+		c.tokens.SetForProfile(key.workspace, contract.ProfileID, contract.Fingerprint, ref, shared.token, shared.expiresAt)
+	}
 	now := c.now()
 	identity := identityKey(key.workspace, contract, registration)
 	c.stateMu.Lock()
@@ -839,7 +932,7 @@ func (c *Controller) removeRegistrationInstances(workspace string, registryKey r
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
 	for key, current := range c.instances {
-		if key.workspace == workspace && current.contract.ProfileID == registryKey.profileID && current.contract.CredentialName == registryKey.registrationID {
+		if key.workspace == workspace && current.contract.ProfileID == registryKey.profileID && current.contract.ProfileWorkspace == registryKey.profileWorkspace && current.contract.CredentialName == registryKey.registrationID {
 			delete(c.instances, key)
 			c.unregisterBindings(key, *current)
 			c.event("instance_removed", key.workspace, key.providerID, current.target.ProviderName, current.contract.CredentialKey, registryKey.registrationID, nil, 0)
@@ -873,6 +966,7 @@ func (c *Controller) publishGeneration(ctx context.Context, key instanceKey, sta
 		current.publishedExpiresAt = state.expiresAt
 		current.pendingPublish = current.tokenDigest != current.publishedTokenDigest || !current.expiresAt.Equal(current.publishedExpiresAt)
 		if !current.pendingPublish {
+			c.observeDeliveryLocked(ctx, current, publication)
 			current.retryAt = time.Time{}
 			current.retryInterval = 0
 			current.retryPublication = false
@@ -921,6 +1015,20 @@ func (c *Controller) scheduleRetry(key instanceKey, state *instance, publication
 	current.retryAt = now.Add(jittered)
 	if current.expiresAt.After(now) && current.retryAt.After(current.expiresAt) {
 		current.retryAt = current.expiresAt
+	}
+	// Delivery backoff cannot hide token refresh or a scheduled source check.
+	// If the RPC crossed a deadline, refresh on the next scan. Exchange
+	// failures keep a future backoff rather than looping on a past deadline.
+	output := c.sharedOutputs[identityKey(key.workspace, current.contract, current.registration)]
+	for _, deadline := range []time.Time{output.refreshAt, output.sourceCheckAt} {
+		if deadline.IsZero() {
+			continue
+		}
+		if deadline.After(now) && deadline.Before(current.retryAt) {
+			current.retryAt = deadline
+		} else if publication && !deadline.After(now) {
+			current.retryAt = now
+		}
 	}
 	*state = *current
 }
@@ -1024,14 +1132,14 @@ func (c *Controller) eventAttrs(level slog.Level, name, workspace, providerID, p
 		attrs = append(attrs, errorAttrs(err)...)
 	}
 	attrs = append(attrs, extra...)
-	c.loggerOrDiscard().LogAttrs(context.Background(), level, "private_key_jwt "+name, attrs...)
+	c.loggerOrDiscard().LogAttrs(context.Background(), level, c.controllerLabel()+" "+name, attrs...)
 }
 
 func (c *Controller) eventFingerprint(name, workspace, providerID, providerName, credentialKey, registrationID, _ string) {
 	sourceMode := c.sourceModeForRegistrationID(registrationID)
 	// Source/token digests are internal deduplication state only. They must not
 	// cross into logs, metrics, Gateway fields, references, or persistence.
-	c.loggerOrDiscard().Info("private_key_jwt "+name, "workspace", workspace, "provider_id", providerID, "provider_name", providerName, "credential_key", credentialKey, "registration_id", registrationID, "source_mode", sourceMode)
+	c.loggerOrDiscard().Info(c.controllerLabel()+" "+name, "workspace", workspace, "provider_id", providerID, "provider_name", providerName, "credential_key", credentialKey, "registration_id", registrationID, "source_mode", sourceMode)
 }
 
 func (c *Controller) sourceModeForRegistrationID(registrationID string) string {
@@ -1049,7 +1157,7 @@ func (c *Controller) sourceModeForRegistrationID(registrationID string) string {
 }
 
 func (c *Controller) eventSummary(workspace string, discovered, active, removed int, elapsed time.Duration) {
-	c.loggerOrDiscard().Info("private_key_jwt reconcile_summary", "workspace", workspace, "discovered", discovered, "active", active, "removed", removed, "duration_ms", elapsed.Milliseconds())
+	c.loggerOrDiscard().Info(c.controllerLabel()+" reconcile_summary", "workspace", workspace, "discovered", discovered, "active", active, "removed", removed, "duration_ms", elapsed.Milliseconds())
 }
 
 func (c *Controller) loggerOrDiscard() *slog.Logger {
@@ -1087,13 +1195,8 @@ func profileErrorField(err error) string {
 }
 
 func safeMutationID(value string) string {
-	if len(value) < 8 || len(value) > 128 {
+	if len(value) < 8 || strings.Contains(value, ".") || observe.SafeLabel(value) != value {
 		return ""
-	}
-	for _, r := range value {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
-			return ""
-		}
 	}
 	return value
 }
@@ -1175,7 +1278,9 @@ func sourceFailureAttrs(contract Contract, registration Registration, stage stri
 		mode = "unknown"
 	}
 	attrs := []slog.Attr{slog.String("stage", stage), slog.String("source_mode", mode), slog.String("credential_name", observe.SafeLabel(contract.CredentialName))}
-	attrs = append(attrs, observe.ReferenceAttrs(ref, false)...)
+	if contract.KubernetesLogin == nil {
+		attrs = append(attrs, observe.ReferenceAttrs(ref, false)...)
+	}
 	if stage == "source_read" {
 		attrs = append(attrs, observe.ReadFailureAttrs(err)...)
 	}
@@ -1199,7 +1304,12 @@ func exchangeAttrs(state instance, trigger string, now time.Time, err error) []s
 			oldState = "valid"
 		}
 	}
-	attrs = append(attrs, slog.String("assertion_algorithm", algorithm), slog.String("trigger", observe.SafeLabel(trigger)), slog.String("old_token_state", oldState))
+	if state.contract.KubernetesLogin == nil {
+		attrs = append(attrs, slog.String("assertion_algorithm", algorithm))
+	} else {
+		attrs = append(attrs, slog.String("refresh_kind", KindKubernetesTokenRefresh))
+	}
+	attrs = append(attrs, slog.String("trigger", observe.SafeLabel(trigger)), slog.String("old_token_state", oldState))
 	if !state.expiresAt.IsZero() {
 		attrs = append(attrs, slog.Time("prior_expiry", state.expiresAt))
 	}
@@ -1279,5 +1389,5 @@ func (c *Controller) logTokenScan(ctx context.Context, key instanceKey, now time
 	if present && !nextRefresh.IsZero() {
 		attrs = append(attrs, slog.Time("next_refresh_at", nextRefresh))
 	}
-	c.loggerOrDiscard().LogAttrs(ctx, slog.LevelInfo, "private_key_jwt token_scan", attrs...)
+	c.loggerOrDiscard().LogAttrs(ctx, slog.LevelInfo, state.contract.label()+" token_scan", attrs...)
 }

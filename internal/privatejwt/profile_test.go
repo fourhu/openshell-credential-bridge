@@ -190,8 +190,9 @@ func TestPrivateKeyTransforms(t *testing.T) {
 	}
 	p := testProfile()
 	p.Annotations[credentialAnnotation("access_token", "access_token_ref")] = "hcv:secret/data/output#base64(token)"
-	if _, rejected := ParseContracts(p); len(rejected) == 0 {
-		t.Fatal("output transform accepted")
+	contracts, rejected := ParseContracts(p)
+	if len(rejected) != 0 || len(contracts) != 1 || contracts[0].AccessTokenRef != "hcv:secret/data/output#base64(token)" {
+		t.Fatalf("opaque output reference rejected or transformed: %v", rejected)
 	}
 }
 

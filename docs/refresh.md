@@ -18,6 +18,63 @@ RPC or companion Gateway build is required or called.
   not read the signing key. When due, Bridge fetches the key fresh and exchanges
   a new token, then publishes metadata using existing official Gateway APIs.
 
+A failed publication or missing delivery receipt does not postpone that refresh.
+Retries before the refresh point reuse the current generation. At the refresh
+point, Bridge exchanges a new token even while delivery remains pending. If a
+publication returns after the refresh point, the next scan refreshes immediately.
+A failed exchange still backs off; the previous token remains usable only until
+its original expiry. Gateway acceptance still does not prove Supervisor delivery.
+
+## Token references
+
+Set `access_token_ref` to the exact Provider credential value. Any non-empty
+string is accepted, including spaces and `team-a-kube-token`. The Bridge does
+not trim it, change case, require a prefix, or apply a character set. An empty
+or missing annotation is invalid; there is no `bridge:<name>` default.
+
+Import the Profile before creating its Provider. On first Store, before the
+Provider exists, the Bridge lists all Profiles visible in the named workspace,
+including platform Profiles. Discovery keeps their source identities separate:
+an empty Provider `profile_workspace` selects the platform Profile even when a
+workspace Profile shadows the same ID. A marker matching the Provider's workspace
+selects its effective Profile (workspace when present, otherwise platform).
+Static Profiles remain valid for either marker. Other workspaces are rejected.
+Uniqueness covers the visible Profiles: exactly one
+managed credential may declare a given reference, even if the other declaration
+uses a different environment key. Distinct workspaces may reuse a reference
+when their visible Profiles do not conflict. A value equal to one declaration
+and an environment key in that credential's `env_vars` creates a token handle.
+Duplicate declarations or a matching value with the wrong key are rejected.
+
+Each Store currently reads the complete paginated Profile list when the Gateway
+client is enabled. This adds a Gateway request dependency to ordinary HCV and
+managed writes too. The Bridge never calls GetProvider to classify a new value
+and never sends that value to Gateway. A failed or incomplete list rejects the
+write with `Unavailable` (or `PermissionDenied`) and stores nothing, rather than
+misclassifying the value as plaintext. Retry the caller's operation after the
+Gateway is ready or its permissions are repaired; Store does not poll internally.
+With a successful empty or unmatched list, `hcv:` remains a Vault reference and
+any other value is ordinary managed storage when that is enabled. This is why
+the intended Profile must already be imported before Provider creation.
+
+The handle is opaque and owner-scoped. A missing in-memory binding returns an
+error and does not read Vault or return the selector. After the Provider is
+discovered, Resolve returns the token for that same handle. Another Provider,
+workspace, or environment key cannot use it. Before discovery or after a Bridge
+restart, Resolve returns `Unavailable` and logs an `error` event without the
+value or reference. The process keeps running. Retry Resolve after discovery
+and source access recover; the existing handle needs no replacement.
+
+### Existing private-key JWT Providers
+
+An existing handle keeps its backend. An old `hcv:` handle remains a Vault
+reference and still checks memory before Vault. A new Store of that same
+string becomes a token handle only when a current Profile declares it. Updating
+a managed handle to a newly declared token reference is rejected with
+`FailedPrecondition`; it never stores the reference as plaintext. An
+`hcv:` value with no matching declaration is still read from Vault, so keep
+legacy output locations separate from real secrets.
+
 ## How the Bridge tracks ordinary HCV changes
 
 With checks disabled, the next Resolve can see a rotation after the cache expires.
@@ -92,6 +149,13 @@ including PKJWT, are excluded from ordinary HCV checks. See the
 [Helm values](../charts/openshell-credential-bridge/examples/hcv-refresh-values.yaml)
 and [ProviderProfile](../charts/openshell-credential-bridge/examples/hcv-refresh-profile.yaml).
 
+## Kubernetes token scheduling
+
+[LDAP-backed Kubernetes login](kubernetes-login.md#refresh-and-live-delivery)
+checks both the Profile and Vault password every 60 seconds independently of
+ordinary HCV checks. The Bridge refreshes before expiry and checks delivery
+receipts for each targeted sandbox during normal operation.
+
 ## Private-key JWT scheduling
 
 PKJWT requires Gateway CredentialRuntime, the external driver and client mTLS.
@@ -108,15 +172,15 @@ whose Profile contract changed. Replicas do not coordinate token minting.
 
 ## Planned shutdown
 
-Planned Bridge-only `SIGTERM` uses a bounded best-effort handoff when PKJWT is
-enabled. The Bridge blocks new Gateway updates. Already-issued updates
+Planned Bridge-only `SIGTERM` uses a bounded best-effort handoff when PKJWT or
+Kubernetes login is enabled. The Bridge blocks new Gateway updates. Already-issued updates
 may finish while ordinary UDS resolution stays available. If a targeted delivery
 was accepted recently (or its outcome is uncertain), Bridge retains only the
 remaining part of an internal 10-second delivery opportunity, bounded by known
 token expiry and a total 15-second shutdown budget. An idle process or an update
 older than that window exits promptly. SIGINT can abort the wait. Existing gRPC
-in-flight draining remains bounded separately. No readiness/status RPC is used,
-no credential is exported or persisted, and no public configuration is added.
+in-flight draining remains bounded separately. The shutdown handoff uses
+no readiness RPC and never exports or persists credentials.
 
 With stock v0.1.11 polling, elapsed time and RPC completion alone cannot
 confirm Supervisor application. It cannot guarantee uninterrupted

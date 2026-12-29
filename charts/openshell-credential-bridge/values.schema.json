@@ -300,6 +300,13 @@
         "fsGroup": { "type": ["integer", "null"], "minimum": 1 }
       }
     },
+    "kubernetesLogin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "privateKeyJWT": {
       "type": "object",
       "additionalProperties": false,

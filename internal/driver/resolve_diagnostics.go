@@ -38,7 +38,7 @@ func (d *Driver) logMemory(ctx context.Context, event string, owner tokenregistr
 		}
 	}
 	attrs = append(attrs, slog.String("grpc_code", code.String()))
-	d.options.Logger.LogAttrs(ctx, level, "private_key_jwt "+event, attrs...)
+	d.options.Logger.LogAttrs(ctx, level, event, attrs...)
 }
 
 func (d *Driver) logOrdinaryResolveFailure(ctx context.Context, owner storage.Owner, requestID string, ref backend.Reference, batchSize int, binding string, err error) {

@@ -140,9 +140,12 @@ server:
   logLevel: {{ .Values.driver.logLevel | quote }}
   socketPath: /run/openshell/credential-bridge.sock
   metricsAddress: {{ .Values.driver.metricsAddress | quote }}
-{{- if or .Values.privateKeyJWT.enabled $checks }}
+{{- if and .Values.kubernetesLogin.enabled (not $broker.enabled) }}
+{{- fail "kubernetesLogin requires broker.enabled" }}
+{{- end }}
+{{- if or .Values.privateKeyJWT.enabled .Values.kubernetesLogin.enabled $checks }}
 {{- if not .Values.gatewayClient.existingSecret }}
-{{- fail "gatewayClient.existingSecret is required for privateKeyJWT or broker.checkInterval" }}
+{{- fail "gatewayClient.existingSecret is required for privateKeyJWT, kubernetesLogin or broker.checkInterval" }}
 {{- end }}
 {{- if not .Values.gateway.fsGroup }}
 {{- fail "gateway.fsGroup is required with gatewayClient.existingSecret" }}
@@ -158,6 +161,10 @@ gateway:
   clientKeyFile: {{ printf "%s/tls.key" $gatewayMount | quote }}
   serverName: {{ .Values.gatewayClient.serverName | quote }}
   timeout: {{ .Values.gatewayClient.timeout | quote }}
+{{- if .Values.kubernetesLogin.enabled }}
+kubernetesLogin:
+  enabled: true
+{{- end }}
 {{- if .Values.privateKeyJWT.enabled }}
 privateKeyJWT:
   enabled: true

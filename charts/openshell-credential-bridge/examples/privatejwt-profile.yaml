@@ -15,6 +15,8 @@
 # Bridge-only parameters live in profile annotations:
 #   openshell.ai/credential-bridge/v1/credentials.<name>.kind
 #   ...private_key_ref, access_token_ref, client_id
+# Provider values exactly match the non-empty access_token_ref annotations:
+#   ACCESS_TOKEN=billing-api-token and BILLING_TOKEN=billing-service-token
 #   optional: audience (default token_url), assertion_ttl (default 120s),
 #             source (vault only), token_timeout,
 #             insecure_skip_verify (boolean, default false; MITM-risky TLS skip for this credential's token HTTP client only)
@@ -36,6 +38,7 @@ credentials:
     required: true
     auth_style: bearer
     header_name: authorization
+    stable_placeholder: true
     refresh:
       strategy: external
       token_url: https://idp-a.example.com/oauth/token
@@ -47,6 +50,7 @@ credentials:
     required: true
     auth_style: bearer
     header_name: authorization
+    stable_placeholder: true
     refresh:
       strategy: external
       token_url: https://idp-b.example.com/token
@@ -61,11 +65,11 @@ credentials:
 annotations:
   openshell.ai/credential-bridge/v1/credentials.api_token.kind: private_jwt_refresh
   openshell.ai/credential-bridge/v1/credentials.api_token.private_key_ref: hcv:secret/data/keys/api#private_key
-  openshell.ai/credential-bridge/v1/credentials.api_token.access_token_ref: hcv:secret/data/tokens/api#access_token
+  openshell.ai/credential-bridge/v1/credentials.api_token.access_token_ref: billing-api-token
   openshell.ai/credential-bridge/v1/credentials.api_token.client_id: api-client
   openshell.ai/credential-bridge/v1/credentials.billing_token.kind: private_jwt_refresh
   openshell.ai/credential-bridge/v1/credentials.billing_token.private_key_ref: hcv:secret/data/keys/billing#private_key
-  openshell.ai/credential-bridge/v1/credentials.billing_token.access_token_ref: hcv:secret/data/tokens/billing#access_token
+  openshell.ai/credential-bridge/v1/credentials.billing_token.access_token_ref: billing-service-token
   openshell.ai/credential-bridge/v1/credentials.billing_token.client_id: billing-client
   openshell.ai/credential-bridge/v1/credentials.billing_token.audience: https://idp-b.example.com/token
   openshell.ai/credential-bridge/v1/credentials.billing_token.assertion_ttl: 120s

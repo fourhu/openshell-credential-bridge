@@ -8,6 +8,8 @@ not an announcement of a published release.
 
 ### Added
 
+- [Provider-scoped token references](docs/refresh.md#token-references) store an exact non-empty `access_token_ref` without a prefix, trim, or default. Existing handles keep their backend. Unmatched `hcv:` values remain Vault references.
+- The Bridge can [sign in to an LDAP-backed Kubernetes token service](docs/kubernetes-login.md) using dynamically discovered ProviderProfile settings and a workspace Vault password, refresh before expiry and deliver the bearer token through a stable sandbox placeholder. It checks for Profile and Vault password changes every 60 seconds and tracks Supervisor installation per sandbox.
 - Provider credentials support restricted Go template pipelines for decoding, formatting and serializing text with [field transforms](docs/workspace-broker.md). Plain fields keep their original values.
 
 - Workspace Broker authentication with delegated Kubernetes TokenRequest and [Helm installation instructions](charts/openshell-credential-bridge/README.md).

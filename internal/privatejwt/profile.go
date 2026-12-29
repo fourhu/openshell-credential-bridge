@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	openshell "github.com/AIAgentRuntime/openshell-credential-bridge/gen/openshell/v1"
+	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/config"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/hcv"
 )
 
@@ -29,11 +30,13 @@ const (
 // ErrNotManaged means no credential on the profile opted in to Bridge private_jwt_refresh.
 var ErrNotManaged = errors.New("profile is not Bridge-managed")
 
-// Contract is one credentials[] entry that opted in to Bridge private_jwt_refresh.
+// Contract describes an external credential managed by the Bridge.
 // Native refresh.token_url/scopes/refresh_before are read from the credential.
 // Annotations supply only fields OpenShell does not declare natively.
 type Contract struct {
+	KubernetesLogin       *config.KubernetesLogin
 	ProfileID             string
+	ProfileWorkspace      string
 	CredentialName        string
 	CredentialKey         string
 	EnvVars               []string
@@ -57,9 +60,12 @@ func credentialAnnotation(name, field string) string {
 	return AnnotationPrefix + "credentials." + name + "." + field
 }
 
-// ParseContracts returns one contract per EXTERNAL credential that opts in with
-// credentials.<name>.kind=private_jwt_refresh. Other entries are skipped.
+// ParseContracts validates the Bridge-managed external credentials of a Profile.
 func ParseContracts(profile *openshell.ProviderProfile) ([]Contract, []error) {
+	return parseContracts(profile, true, true)
+}
+
+func parseContracts(profile *openshell.ProviderProfile, enableJWT, enableKubernetes bool) ([]Contract, []error) {
 	if profile == nil || strings.TrimSpace(profile.GetId()) == "" {
 		return nil, []error{errors.New("provider profile ID is required")}
 	}
@@ -74,7 +80,14 @@ func ParseContracts(profile *openshell.ProviderProfile) ([]Contract, []error) {
 			continue
 		}
 		kind := strings.TrimSpace(annotations[credentialAnnotation(name, "kind")])
-		if kind != KindPrivateJWTRefresh {
+		if kind == KindKubernetesTokenRefresh && enableKubernetes {
+			contract, err := kubernetesContract(profile)
+			if err != nil {
+				return nil, []error{err}
+			}
+			return []Contract{contract}, nil
+		}
+		if kind != KindPrivateJWTRefresh || !enableJWT {
 			continue
 		}
 		refresh := credential.GetRefresh()
@@ -116,6 +129,15 @@ func ParseContracts(profile *openshell.ProviderProfile) ([]Contract, []error) {
 	return contracts, rejected
 }
 
+// tokenReference keeps the annotation bytes. An empty value is invalid.
+// There is no bridge:<name> default, trim, case fold, or character-set limit.
+func tokenReference(configured string) (string, error) {
+	if configured == "" {
+		return "", errors.New("invalid access_token_ref")
+	}
+	return configured, nil
+}
+
 func parseCredentialContract(profileID string, credential *openshell.ProviderProfileCredential, annotations map[string]string) (Contract, error) {
 	name := strings.TrimSpace(credential.GetName())
 	if name == "" || len(name) > 256 || strings.ContainsFunc(name, unicode.IsControl) || strings.ContainsAny(name, " \t\r\n.") {
@@ -123,18 +145,21 @@ func parseCredentialContract(profileID string, credential *openshell.ProviderPro
 	}
 	get := func(field string) string { return strings.TrimSpace(annotations[credentialAnnotation(name, field)]) }
 	privateKeyRef := get("private_key_ref")
-	accessTokenRef := get("access_token_ref")
+	accessTokenRef, hasRef := annotations[credentialAnnotation(name, "access_token_ref")]
 	clientID := get("client_id")
 	plainKeyRef, _, err := hcv.SplitPrivateKey(privateKeyRef)
 	if err != nil {
 		return Contract{}, errors.New("private_key_ref is required and invalid")
 	}
-	if _, err := hcv.ParseReference(accessTokenRef); err != nil {
-		return Contract{}, errors.New("access_token_ref is required and invalid")
+	accessTokenRef, err = tokenReference(accessTokenRef)
+	if !hasRef || err != nil {
+		return Contract{}, errors.New("invalid access_token_ref")
 	}
-	keyRef, _ := hcv.ParseReference(plainKeyRef)
-	outputRef, _ := hcv.ParseReference(accessTokenRef)
-	if keyRef == outputRef {
+	rawKey := annotations[credentialAnnotation(name, "private_key_ref")]
+	if rawKey != "" && rawKey == accessTokenRef {
+		return Contract{}, errors.New("private_key_ref and access_token_ref must differ")
+	}
+	if plainKeyRef == accessTokenRef {
 		return Contract{}, errors.New("private_key_ref and access_token_ref must differ")
 	}
 	if clientID == "" || len(clientID) > 512 || strings.ContainsFunc(clientID, unicode.IsControl) {

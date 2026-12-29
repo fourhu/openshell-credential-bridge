@@ -164,7 +164,7 @@ func serve(parent context.Context, cfg config.Config, logger *slog.Logger) error
 	ctx, cancel := runtimeContext(parent, func(drainCtx context.Context) {
 		select {
 		case <-ready:
-			if cfg.PrivateKeyJWT.Enabled && gatewayClient != nil {
+			if cfg.TokenRefreshEnabled() && gatewayClient != nil {
 				result := gatewayClient.DrainUpdates(drainCtx, cancelProducers)
 				logger.Info("planned shutdown delivery drain", "outcome", result.Reason, "in_flight", result.InFlight, "supervisor_applied", false, "handoff", "best_effort")
 			}
@@ -227,7 +227,7 @@ func serve(parent context.Context, cfg config.Config, logger *slog.Logger) error
 		}
 		return r
 	}
-	if cfg.PrivateKeyJWT.Enabled || cfg.Broker.CheckInterval > 0 {
+	if cfg.TokenRefreshEnabled() || cfg.Broker.CheckInterval > 0 {
 		gatewayClient, err = gateway.Dial(ctx, gateway.Config{
 			Target: cfg.Gateway.Target, CAFile: cfg.Gateway.CAFile,
 			ClientCertFile: cfg.Gateway.ClientCertFile, ClientKeyFile: cfg.Gateway.ClientKeyFile,
@@ -273,19 +273,24 @@ func serve(parent context.Context, cfg config.Config, logger *slog.Logger) error
 	if hcvController != nil {
 		hcvObserver = hcvController
 	}
-	service := driver.New(store, codec, driver.Options{HCVObserver: hcvObserver, Logger: logger, AllowManaged: cfg.Storage.AllowManaged, BrokerResolvers: workspaceResolver, MemoryTokens: memoryTokens})
+	driverOptions := driver.Options{HCVObserver: hcvObserver, Logger: logger, AllowManaged: cfg.Storage.AllowManaged, BrokerResolvers: workspaceResolver, MemoryTokens: memoryTokens}
+	if gatewayClient != nil {
+		driverOptions.ProfileLister = gatewayClient.ListProviderProfiles
+	}
+	service := driver.New(store, codec, driverOptions)
 
 	if hcvController != nil {
 		hcvController.Driver = service
 	}
-	var privateController *privatejwt.Controller
-	if cfg.PrivateKeyJWT.Enabled {
-		privateController, err = privatejwt.NewControllerWithGateway(gatewayClient,
+	var tokenController *privatejwt.Controller
+	if cfg.TokenRefreshEnabled() {
+		tokenController, err = privatejwt.NewControllerWithGateway(gatewayClient,
 			privateJWTReader{resolvers: workspaceResolver}, "vault", logger, observer, memoryTokens)
 		if err != nil {
-			return fmt.Errorf("private_key_jwt controller setup failed: %w", err)
+			return fmt.Errorf("token refresh controller setup failed: %w", err)
 		}
-		logger.Info("private_key_jwt Gateway prerequisites verified", "gateway_credential_driver", cfg.PrivateKeyJWT.GatewayCredentialDriver, "gateway_credential_runtime", cfg.PrivateKeyJWT.GatewayCredentialRuntime, "allow_managed", cfg.Storage.AllowManaged)
+		tokenController.ConfigureRefresh(cfg.PrivateKeyJWT.Enabled, cfg.KubernetesLogin.Enabled)
+		logger.Info("external token refresh configured", "private_key_jwt", cfg.PrivateKeyJWT.Enabled, "kubernetes_login", cfg.KubernetesLogin.Enabled)
 	}
 	return server.Serve(ctx, cfg.Server.SocketPath, service, 30*time.Second, logger, observer, func() {
 		logger.Info("credential driver ready", "broker_enabled", cfg.Broker.Enabled)
@@ -293,8 +298,8 @@ func serve(parent context.Context, cfg config.Config, logger *slog.Logger) error
 		if hcvController != nil {
 			workers.Go(func() { hcvController.Run(producerCtx) })
 		}
-		if privateController != nil {
-			workers.Go(func() { privateController.Run(producerCtx) })
+		if tokenController != nil {
+			workers.Go(func() { tokenController.Run(producerCtx) })
 		}
 	})
 }
@@ -323,7 +328,7 @@ func (r privateJWTReader) Read(ctx context.Context, workspace, sourceMode, locat
 		return "", err
 	}
 	if len(values) != 1 || values[0] == "" {
-		return "", errors.New("private_key_jwt source reference returned no value")
+		return "", errors.New("token source reference returned no value")
 	}
 	return transform.Apply(values[0])
 }

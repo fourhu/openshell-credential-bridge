@@ -55,11 +55,14 @@ type Config struct {
 // Target identifies a Provider instance discovered from Gateway. It is never
 // loaded from Bridge configuration; the controller obtains it from ListProviders.
 type Target struct {
-	Workspace     string
-	ProviderID    string
-	ProviderName  string
-	ProviderType  string
-	CredentialKey string
+	Workspace        string
+	ProviderID       string
+	ProviderName     string
+	ProviderType     string
+	ProfileWorkspace string
+	CredentialKey    string
+	// TrackReadiness retains all scoped receipt identities for follow-up reads.
+	TrackReadiness bool
 }
 
 // Publication contains non-secret acceptance metadata for one provider update.
@@ -193,6 +196,46 @@ func (c *Client) ListProviders(ctx context.Context, pageToken string) ([]*datamo
 		return nil, "", status.Error(codes.Unavailable, "Gateway returned no provider list")
 	}
 	return response.GetProviders(), response.GetNextPageToken(), nil
+}
+
+// ListProviderProfiles returns every profile visible in the workspace,
+// including platform profiles the server includes in that scope. A failed
+// page fails the whole list. The request never carries a credential value.
+func (c *Client) ListProviderProfiles(ctx context.Context, workspace string) ([]*openshell.ProviderProfile, error) {
+	if strings.TrimSpace(workspace) == "" {
+		return nil, fmt.Errorf("%w: workspace is required", ErrBinding)
+	}
+	var all []*openshell.ProviderProfile
+	page := ""
+	seen := make(map[string]struct{})
+	for {
+		rpcCtx, cancel := c.rpcContext(ctx)
+		response, err := c.api.ListProviderProfiles(rpcCtx, &openshell.ListProviderProfilesRequest{
+			WorkspaceScope: namedWorkspaceScope(workspace),
+			PageSize:       listPageSize,
+			PageToken:      page,
+		})
+		cancel()
+		if err != nil {
+			return nil, sanitizeRPCError(err, "cannot list Gateway provider profiles")
+		}
+		if response == nil {
+			return nil, status.Error(codes.Unavailable, "Gateway returned no profile list")
+		}
+		all = append(all, response.GetProfiles()...)
+		next := response.GetNextPageToken()
+		if next == "" {
+			return all, nil
+		}
+		if _, dup := seen[next]; dup || next == page {
+			return nil, status.Error(codes.Unavailable, "Gateway profile list did not advance")
+		}
+		seen[next] = struct{}{}
+		if len(seen) > 1000 {
+			return nil, status.Error(codes.Unavailable, "Gateway profile list is incomplete")
+		}
+		page = next
+	}
 }
 
 func (c *Client) GetProvider(ctx context.Context, workspace, name string) (*datamodel.Provider, error) {
@@ -365,7 +408,7 @@ func validateProviderIdentity(target Target, provider *datamodel.Provider) error
 	}
 	metadata := provider.GetMetadata()
 	if metadata.GetId() != target.ProviderID || metadata.GetName() != target.ProviderName ||
-		metadata.GetWorkspace() != target.Workspace || provider.GetType() != target.ProviderType {
+		metadata.GetWorkspace() != target.Workspace || provider.GetType() != target.ProviderType || provider.GetProfileWorkspace() != target.ProfileWorkspace {
 		return fmt.Errorf("%w: Gateway provider identity or profile changed", ErrBinding)
 	}
 	return nil
@@ -387,7 +430,7 @@ func publicationFromResponse(target Target, previousVersion uint64, response *op
 	}
 	publication := Publication{MutationID: response.GetMutationId(), ResourceVersion: provider.GetMetadata().GetResourceVersion(), TargetReceiptCount: len(response.GetTargetReceipts())}
 	for i, receipt := range response.GetTargetReceipts() {
-		if i >= MaxLoggedDeliveryTargets {
+		if !target.TrackReadiness && i >= MaxLoggedDeliveryTargets {
 			break
 		}
 		if receipt == nil || receipt.GetWorkspace() != target.Workspace || receipt.GetProvider() != target.ProviderName || receipt.GetMutationId() != response.GetMutationId() {
@@ -397,7 +440,15 @@ func publicationFromResponse(target Target, previousVersion uint64, response *op
 		if desired == nil || (desired.GetProviderId() != "" && desired.GetProviderId() != target.ProviderID) {
 			continue
 		}
+		if target.TrackReadiness && (desired.GetProviderId() != target.ProviderID || desired.GetProviderResourceVersion() != publication.ResourceVersion ||
+			desired.GetSandbox() == "" || desired.GetSandboxId() == "" || receipt.GetReceiptId() == "" ||
+			observe.SafeLabel(desired.GetSandbox()) != desired.GetSandbox() || observe.SafeLabel(desired.GetSandboxId()) != desired.GetSandboxId() || observe.SafeLabel(receipt.GetReceiptId()) != receipt.GetReceiptId()) {
+			continue
+		}
 		publication.Targets = append(publication.Targets, DeliveryTarget{SandboxID: observe.SafeLabel(desired.GetSandboxId()), Sandbox: observe.SafeLabel(desired.GetSandbox()), ReceiptID: observe.SafeLabel(receipt.GetReceiptId()), ProviderResourceVersion: desired.GetProviderResourceVersion(), ProviderEnvRevision: desired.GetProviderEnvRevision(), ConfigRevision: desired.GetConfigRevision()})
+	}
+	if target.TrackReadiness && len(publication.Targets) != publication.TargetReceiptCount {
+		return Publication{}, fmt.Errorf("%w: incomplete sandbox delivery receipt", ErrUncertain)
 	}
 	return publication, nil
 }

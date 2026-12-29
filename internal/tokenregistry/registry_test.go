@@ -8,6 +8,26 @@ import (
 	"time"
 )
 
+func TestLazyRefreshCannotOverwriteProactiveRotation(t *testing.T) {
+	registry := New()
+	owner := Owner{Workspace: "team-a", ProviderID: "id", Provider: "provider", CredentialKey: "KUBE_TOKEN"}
+	const ref = "bridge:kube_token"
+	deadline := time.Now().Add(time.Hour)
+	err := registry.Register(owner, "cluster", "fp", ref, func(context.Context) (Value, error) {
+		registry.SetForProfile(owner.Workspace, "cluster", "fp", ref, "new", deadline)
+		return Value{Token: "old", ExpiresAt: deadline}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		got, ok, err := registry.Lookup(t.Context(), owner, ref)
+		if err != nil || !ok || got.Token != "new" {
+			t.Fatal("lazy refresh returned or restored an obsolete token")
+		}
+	}
+}
+
 func TestUnregisterDoesNotAcceptInFlightRefresh(t *testing.T) {
 	registry := New()
 	owner := Owner{Workspace: "team-a", ProviderID: "provider-id", Provider: "provider", CredentialKey: "ACCESS_TOKEN"}

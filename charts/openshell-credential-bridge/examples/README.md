@@ -12,6 +12,7 @@ keep every intended workspace in the final list. Only the Broker can resolve
 | Use a private Vault CA and SQLite | [bridge-values.yaml](bridge-values.yaml) | CA ConfigMap in the Gateway namespace |
 | Connect to Vault Enterprise | [enterprise-kubernetes-values.yaml](enterprise-kubernetes-values.yaml) | Vault namespace and Kubernetes auth mount |
 | Enable ordinary HCV background checks | [hcv-refresh-values.yaml](hcv-refresh-values.yaml) | [HCV Profile](hcv-refresh-profile.yaml) and local Gateway client mTLS |
+| Refresh a Kubernetes token | [kubernetes-login-values.yaml](kubernetes-login-values.yaml) | [Kubernetes Profile](kubernetes-login-profile.yaml) and [login service requirements](../../../docs/kubernetes-login.md) |
 | Exchange a private-key JWT | [privatejwt-values.yaml](privatejwt-values.yaml) | [JWT Profile](privatejwt-profile.yaml), Gateway client mTLS and CredentialRuntime |
 | Use PostgreSQL | [postgres-values.yaml](postgres-values.yaml) or [two workspaces](workspace-identities-values.yaml) | Existing DSN Secret and a dedicated initialized database |
 

@@ -1,0 +1,30 @@
+id: k8s-team-a
+display_name: Team A Kubernetes
+category: data
+credentials:
+  - name: kube_token
+    # Provider binding: KUBE_TOKEN=team-a-kube-token
+    env_vars: [KUBE_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+    stable_placeholder: true
+    refresh:
+      strategy: external
+      token_url: https://login.example.com/token
+      refresh_before: 60s
+annotations:
+  openshell.ai/credential-bridge/v1/credentials.kube_token.kind: kubernetes_token_refresh
+  openshell.ai/credential-bridge/v1/credentials.kube_token.api_server: https://api.example.com:6443
+  openshell.ai/credential-bridge/v1/credentials.kube_token.api_server_field: audience
+  openshell.ai/credential-bridge/v1/credentials.kube_token.username: team-a-reader
+  openshell.ai/credential-bridge/v1/credentials.kube_token.password_ref: hcv:secret/data/team-a/ldap#password
+  openshell.ai/credential-bridge/v1/credentials.kube_token.access_token_ref: team-a-kube-token
+  openshell.ai/credential-bridge/v1/credentials.kube_token.insecure_skip_verify: "false"
+  openshell.ai/credential-bridge/v1/credentials.kube_token.token_timeout: 5s
+endpoints:
+  - host: api.example.com
+    port: 6443
+    protocol: rest
+    access: read-only
+    enforcement: enforce

@@ -948,6 +948,45 @@ func TestControllerLateMintDoesNotOverwriteNewContract(t *testing.T) {
 	}
 }
 
+func TestPrivateJWTNamedTokenAndLegacyMigration(t *testing.T) {
+	profile := testProfile()
+	g := &fakeControllerGateway{providers: []*datamodel.Provider{testProvider("p1", "one")}, profile: profile}
+	reader := &fakeControllerReader{values: []string{"key-a", "key-b", "key-c"}}
+	c, err := NewController(nil, []Workspace{{Name: "team-a", PollInterval: time.Minute, Gateway: g}}, reader, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.minterFactory = func(Contract) (Minter, error) { return fakeControllerMinter{}, nil }
+	reconcile := func() { c.reconcileWorkspace(t.Context(), c.workspaces[0]) }
+	check := func(ref, want string) {
+		t.Helper()
+		owner := tokenregistry.Owner{Workspace: "team-a", ProviderID: "p1", Provider: "one", CredentialKey: "ACCESS_TOKEN"}
+		got, matched, err := c.tokens.Lookup(t.Context(), owner, ref)
+		if matched != (want != "") || err != nil || got.Token != want {
+			t.Fatal("unexpected binding for", ref)
+		}
+	}
+	key := credentialAnnotation("access_token", "access_token_ref")
+	legacy := profile.Annotations[key]
+	reconcile()
+	check(legacy, "access-key-a")
+	check("bridge:access_token", "")
+	if reader.calls != 1 {
+		t.Fatal("unexpected extra exchange")
+	}
+	delete(profile.Annotations, key)
+	reconcile()
+	check(legacy, "")
+	check("bridge:access_token", "")
+	profile.Annotations[key] = "bridge:billing/primary"
+	reconcile()
+	check("bridge:access_token", "")
+	check("bridge:billing/primary", "access-key-b")
+	g.providers = nil
+	reconcile()
+	check("bridge:billing/primary", "")
+}
+
 func TestControllerAccessTokenRefChangeDropsOldBinding(t *testing.T) {
 	profile := testProfile()
 	gatewayFake := &fakeControllerGateway{
@@ -968,11 +1007,4 @@ func TestControllerAccessTokenRefChangeDropsOldBinding(t *testing.T) {
 	if got := registeredToken(t, controller, "p1", "one", "ACCESS_TOKEN", "hcv:secret/data/tokens/rotated#access_token"); got != "access-key-b" {
 		t.Fatalf("new ref token = %q", got)
 	}
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

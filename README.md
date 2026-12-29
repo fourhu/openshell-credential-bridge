@@ -7,6 +7,7 @@ workspaces and never falls back to a shared role or a mounted secret file.
 
 | Task | Guide |
 | --- | --- |
+| Use an LDAP-backed Kubernetes token in a sandbox | [Kubernetes login and refresh](docs/kubernetes-login.md) |
 | Use a Vault field in an application | [Configure a Provider](docs/workspace-broker.md) |
 | Install the Broker or upgrade an existing deployment | [Helm installation](charts/openshell-credential-bridge/README.md) · [Migration](#migrate-to-broker-only-hcv) |
 | Set up a service account and Vault policy | [Vault checklist](docs/enterprise-hcv-tenancy.md) |

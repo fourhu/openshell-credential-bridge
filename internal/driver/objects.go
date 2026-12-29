@@ -44,6 +44,7 @@ func newID() string {
 
 const (
 	referencePrefix = "hcv:v1:"
+	tokenPrefix     = "token:v1:"
 	managedPrefix   = "db:v1:"
 )
 
@@ -55,8 +56,11 @@ func (d *Driver) handleTag(key storage.Key, o storage.Owner) []byte {
 
 func (d *Driver) makeHandle(key storage.Key, o storage.Owner) *model.CredentialHandle {
 	prefix := managedPrefix
-	if key.ObjectType == storage.TypeReference {
+	switch key.ObjectType {
+	case storage.TypeReference:
 		prefix = referencePrefix
+	case storage.TypeTokenReference:
+		prefix = tokenPrefix
 	}
 	return &model.CredentialHandle{Driver: Name, Handle: prefix + key.ID + "." + base64.RawURLEncoding.EncodeToString(d.handleTag(key, o))}
 }
@@ -74,6 +78,8 @@ func (d *Driver) parseHandle(h *model.CredentialHandle, o storage.Owner) (storag
 	switch {
 	case strings.HasPrefix(h.Handle, referencePrefix):
 		key.ObjectType, rest = storage.TypeReference, h.Handle[len(referencePrefix):]
+	case strings.HasPrefix(h.Handle, tokenPrefix):
+		key.ObjectType, rest = storage.TypeTokenReference, h.Handle[len(tokenPrefix):]
 	case strings.HasPrefix(h.Handle, managedPrefix):
 		key.ObjectType, rest = storage.TypeManaged, h.Handle[len(managedPrefix):]
 	default:
@@ -136,6 +142,7 @@ func (d *Driver) put(ctx context.Context, key storage.Key, o storage.Owner, ref 
 		p.Tag = d.referenceTag(key, o, p)
 		payload, err = json.Marshal(p)
 	} else {
+		// For TypeTokenReference, value is only the exact declared selector.
 		payload, err = d.codec.Seal(key, o, value)
 	}
 	if err != nil {

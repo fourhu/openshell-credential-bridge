@@ -131,24 +131,35 @@ func TestControllerRefreshFailureDoesNotExtendTrueExpiry(t *testing.T) {
 	}
 }
 
-func TestControllerRefreshPublicationRetryDoesNotRemint(t *testing.T) {
+func TestControllerRefreshPublicationRetryRespectsRefreshDeadline(t *testing.T) {
 	for _, noDelivery := range []bool{false, true} {
 		t.Run(fmt.Sprint("no-delivery-", noDelivery), func(t *testing.T) {
-			f := newRefreshFixture(t, 30*time.Second, 29*time.Second, 1)
-			if noDelivery {
-				f.g.noDelivery = 1
-			} else {
-				f.g.failPublishes = 1
-			}
-			f.advance(time.Second)
-			f.reconcile()
-			if f.calls.Load() != 2 || !f.state().pendingPublish {
-				t.Fatal("successful exchange must retain its pending generation")
-			}
-			f.advance(2 * time.Second) // Even the new token's lead is now due.
-			f.reconcile()
-			if f.calls.Load() != 2 || f.state().pendingPublish || len(f.g.updates) != 2 {
-				t.Fatal("publication retry reminted or failed to publish the retained generation")
+			for _, tc := range []struct {
+				name          string
+				lead, advance time.Duration
+				wantMints     int64
+			}{
+				{"before-refresh-reuses", 10 * time.Second, 20 * time.Second, 2},
+				{"past-refresh-remints", 29 * time.Second, time.Second, 3},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					f := newRefreshFixture(t, 30*time.Second, tc.lead, 1)
+					if noDelivery {
+						f.g.noDelivery = 1
+					} else {
+						f.g.failPublishes = 1
+					}
+					f.advance(tc.advance)
+					f.reconcile()
+					if f.calls.Load() != 2 || !f.state().pendingPublish {
+						t.Fatal("successful exchange must retain its pending generation")
+					}
+					f.advance(2 * time.Second)
+					f.reconcile()
+					if f.calls.Load() != tc.wantMints || f.state().pendingPublish || len(f.g.updates) != 2 || !f.state().retryAt.IsZero() {
+						t.Fatal("publication retry did not honor the token's refresh deadline or clear the delivered generation")
+					}
+				})
 			}
 		})
 	}

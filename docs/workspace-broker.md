@@ -150,9 +150,9 @@ BEGIN/END lines and newlines. Standard Base64 requires padding; Base64url accept
 padded or unpadded input. Plain `#private_key` keeps the PEM unchanged, with no
 automatic decoding. Base64 is an encoding, not encryption.
 
-Only the private-key source annotation accepts these wrappers. The synthetic
-`access_token_ref` must remain canonical and differ from the underlying source
-field. Reads still use the exact workspace Broker role, bypass request caching,
+Only the private-key source annotation accepts these wrappers. Use
+[an exact token reference](refresh.md#token-references) for the generated token.
+Signing key reads use the exact workspace Broker role, bypass request caching,
 and reject invalid decoded text with sanitized errors. A role grant covers the
 whole Vault KV document, including sibling fields; encoding adds no authority.
 
@@ -172,9 +172,10 @@ refresh time. Token memory and singleflight/output locks are process-local; they
 are lost on restart and are not shared by Bridge replicas. A new process can mint
 a cold token only after it has discovered the profile and registered the exact
 owner/reference binding, and only with working Gateway connectivity and authorized
-source access. Broker workspace authentication remains required. Before a matching
-memory binding exists, the ordinary HCV path can attempt to read the synthetic
-output locator and return Vault 404.
+source access. Broker workspace authentication remains required. An unregistered
+token handle returns an error and logs `error_category=binding_unavailable`
+at `error` level without the value or reference. Only legacy `hcv:` outputs can
+fall through to an ordinary Vault read and return Vault 404.
 
 Multiple Gateway/Bridge instances also require consistent live Provider/profile
 metadata and bound references, and compatible Bridge handle storage and encryption

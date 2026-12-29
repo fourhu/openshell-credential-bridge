@@ -57,7 +57,7 @@ func (g *receiptDiagnosticGateway) PublishGenerationResult(ctx context.Context, 
 	if g.err != nil {
 		return gateway.Publication{}, g.err
 	}
-	err := g.fakeControllerGateway.PublishGeneration(ctx, target, expiry)
+	err := g.PublishGeneration(ctx, target, expiry)
 	return g.publication, err
 }
 func TestLifecycleExpiryReuseRefreshAndDelivery(t *testing.T) {

@@ -1,0 +1,22 @@
+# Replace the sample workspace, Vault address, role and Secret names.
+broker:
+  enabled: true
+  audience: vault
+tenant:
+  workspaces:
+    - workspace: team-a
+      sa: vault-app
+      role: team-a-reader
+vault:
+  address: https://vault.example.com:8200
+gateway:
+  fsGroup: 65532
+gatewayClient:
+  existingSecret: bridge-operator-tls
+  serverName: openshell.local
+storage:
+  allowManaged: true
+  encryption:
+    existingSecret: bridge-kek
+kubernetesLogin:
+  enabled: true

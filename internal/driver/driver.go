@@ -14,6 +14,7 @@ import (
 
 	pb "github.com/AIAgentRuntime/openshell-credential-bridge/gen/credentials/v1"
 	ext "github.com/AIAgentRuntime/openshell-credential-bridge/gen/extension/v1"
+	openshell "github.com/AIAgentRuntime/openshell-credential-bridge/gen/openshell/v1"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/backend"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/crypto"
 	"github.com/AIAgentRuntime/openshell-credential-bridge/internal/storage"
@@ -46,9 +47,15 @@ type Options struct {
 	// Nil means denied, never a default identity or ambient reader.
 	BrokerResolvers func(string) Resolver
 
-	// MemoryTokens contains only explicitly registered private_key_jwt bindings.
+	// MemoryTokens contains only explicitly registered external token bindings.
 	// Ordinary references continue through the configured resolver.
 	MemoryTokens *tokenregistry.Registry
+
+	// ProfileLister lists profiles already imported in a workspace. It must not
+	// receive the credential value and must not call GetProvider. A nil lister
+	// means no profiles are visible. A returned error is a failed list, never
+	// an empty one.
+	ProfileLister func(context.Context, string) ([]*openshell.ProviderProfile, error)
 }
 
 type Driver struct {
@@ -159,25 +166,24 @@ func (d *Driver) StoreCredential(ctx context.Context, req *pb.StoreCredentialReq
 		return nil, status.Error(codes.InvalidArgument, "invalid object_id")
 	}
 
-	kind := storage.TypeManaged
-	var ref credentialReference
-	if strings.HasPrefix(req.Value, "hcv:") {
-		kind = storage.TypeReference
-		var err error
-		ref, err = d.authorizedReference(req.Value, owner.Workspace)
-		if err != nil {
-			return nil, err
-		}
-	} else if !d.options.AllowManaged {
-		return nil, status.Error(codes.PermissionDenied, "managed credential storage is disabled")
-	} else if req.Value == "" {
-		return nil, status.Error(codes.InvalidArgument, "credential value is required")
+	kind, ref, err := d.classifyNewCredential(ctx, owner, req.Value)
+	if err != nil {
+		return nil, err
 	}
 
 	if req.ExistingHandle != nil {
 		key, err := d.parseHandle(req.ExistingHandle, owner)
 		if err != nil {
 			return nil, err
+		}
+		if key.ObjectType == storage.TypeReference && kind == storage.TypeTokenReference {
+			// An old PKJWT HCV handle keeps its backend after its output is
+			// declared as a token reference. Only a valid HCV field can replace it.
+			ref, err = d.authorizedReference(req.Value, owner.Workspace)
+			if err != nil {
+				return nil, err
+			}
+			kind = storage.TypeReference
 		}
 		if key.ObjectType != kind {
 			return nil, status.Error(codes.FailedPrecondition, "cannot change a credential handle's backend")
@@ -331,10 +337,18 @@ func (d *Driver) ResolveCredentials(ctx context.Context, req *pb.ResolveCredenti
 			return nil, err
 		}
 		c := &pb.ResolvedCredential{RequestId: req.Credentials[i].RequestId}
-		if q.key.ObjectType == storage.TypeReference {
-			ref, err := d.authorizedReference(value, q.owner.Workspace)
-			if err != nil {
-				return nil, err
+		memoryOnly := q.key.ObjectType == storage.TypeTokenReference
+		if memoryOnly || q.key.ObjectType == storage.TypeReference {
+			var ref credentialReference
+			if memoryOnly {
+				if d.resolverFor(q.owner.Workspace) == nil {
+					return nil, status.Error(codes.PermissionDenied, "workspace Broker identity required")
+				}
+			} else {
+				ref, err = d.authorizedReference(value, q.owner.Workspace)
+				if err != nil {
+					return nil, err
+				}
 			}
 			memoryBinding := "disabled"
 			if d.options.MemoryTokens != nil {
@@ -346,11 +360,15 @@ func (d *Driver) ResolveCredentials(ctx context.Context, req *pb.ResolveCredenti
 					if profileID == "" {
 						profileID = d.options.MemoryTokens.ProfileID(owner, value)
 					}
+					kind := "private_key_jwt"
+					if memoryOnly {
+						kind = "bridge"
+					}
 					if err != nil {
-						d.logMemory(ctx, "memory_token_resolve_failed", owner, profileID, req.Credentials[i].RequestId, memoryState, err)
+						d.logMemory(ctx, kind+" memory_token_resolve_failed", owner, profileID, req.Credentials[i].RequestId, memoryState, err)
 						return nil, memoryTokenError(err)
 					}
-					d.logMemory(ctx, "memory_token_cache_hit", owner, profileID, req.Credentials[i].RequestId, memoryState, nil)
+					d.logMemory(ctx, kind+" memory_token_cache_hit", owner, profileID, req.Credentials[i].RequestId, memoryState, nil)
 					c.Value = memory.Token
 					c.ExpirationTime = timestamppb.New(memory.ExpiresAt)
 					result.Credentials[i] = c
@@ -358,6 +376,10 @@ func (d *Driver) ResolveCredentials(ctx context.Context, req *pb.ResolveCredenti
 				}
 			}
 
+			if memoryOnly {
+				d.logUnresolvedToken(ctx, q.owner, req.Credentials[i].RequestId)
+				return nil, status.Error(codes.Unavailable, "Bridge token binding unavailable")
+			}
 			b := batches[q.owner.Workspace]
 			if b == nil {
 				b = &referenceBatch{}
@@ -444,7 +466,7 @@ func memoryTokenError(err error) error {
 	case errors.Is(err, context.DeadlineExceeded):
 		return status.Error(codes.DeadlineExceeded, "memory credential request timed out")
 	default:
-		return status.Error(codes.Unavailable, "private_key_jwt memory credential unavailable")
+		return status.Error(codes.Unavailable, "memory credential unavailable")
 	}
 }
 

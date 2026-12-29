@@ -44,6 +44,13 @@ for mode in off on; do
   helm template ocb "$CHART" -f "$tmp/$mode.yaml" --set render.gatewayPatch=true --show-only templates/gateway-patch.yaml >"$tmp/$mode-patch.yaml"
 done
 CFG='select(.metadata.name=="ocb-openshell-credential-bridge-config") | .data["credential-bridge.yaml"] | fromyaml'
+login="$CHART/examples/kubernetes-login-values.yaml"
+helm template ocb "$CHART" -f "$login" --set render.gatewayPatch=true >"$tmp/login.yaml"
+yqeq "Kubernetes login discovery" "$tmp/login.yaml" "$CFG | .kubernetesLogin.enabled" true
+hasnt "no cluster inventory in sidecar config" 'login.example.com\|api.example.com\|passwordRef\|password_ref' "$tmp/login.yaml"
+has "Kubernetes login mounts Gateway mTLS" 'name: credential-bridge-gateway-client-tls' "$tmp/login.yaml"
+reject "Kubernetes login rejects static cluster inventory" 'kubernetesLogins' "$(yq '.kubernetesLogins = []' "$login")"
+reject "Kubernetes login requires Broker" 'requires broker.enabled' "$(yq '.kubernetesLogin.enabled = true' "$tmp/off.yaml")"
 yqeq "explicit Broker enabled" "$tmp/on-all.yaml" "$CFG | .broker.enabled" true
 yqeq "workspace SA" "$tmp/on-all.yaml" "$CFG | .tenant.workspaces[] | select(.workspace==\"team-a\") | .sa" vault-sa
 yqeq "workspace role" "$tmp/on-all.yaml" "$CFG | .tenant.workspaces[] | select(.workspace==\"team-b\") | .role" team-b-reader

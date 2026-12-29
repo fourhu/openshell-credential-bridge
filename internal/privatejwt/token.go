@@ -75,7 +75,7 @@ type SecretReader interface {
 	Read(context.Context, string) (string, error)
 }
 
-// Minter creates one access token from one freshly-read private key.
+// Minter exchanges a freshly read workspace secret for one token.
 type Minter interface {
 	Mint(context.Context, string) (Token, error)
 }
@@ -171,38 +171,43 @@ func (m *HTTPMinter) Mint(ctx context.Context, privateKeyPEM string) (Token, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	response, err := m.http.Do(req)
+	body, err := sendTokenRequest(m.http, req)
 	if err != nil {
-		if errors.Is(err, context.Canceled) {
-			return Token{}, &TokenEndpointError{Category: "canceled"}
-		}
-		if errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err) {
-			return Token{}, &TokenEndpointError{Category: "timeout"}
-		}
-		if isTLSError(err) {
-			return Token{}, &TokenEndpointError{Category: "tls"}
-		}
-		return Token{}, &TokenEndpointError{Category: "network"}
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxTokenResponse+1))
-	if err != nil || len(body) > maxTokenResponse {
-		return Token{}, &TokenEndpointError{Category: "invalid_response"}
-	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return Token{}, &TokenEndpointError{Category: "status", StatusCode: response.StatusCode}
+		return Token{}, err
 	}
 	var result struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
 	}
-	if err := json.Unmarshal(body, &result); err != nil || strings.TrimSpace(result.AccessToken) == "" || result.ExpiresIn <= 0 {
-		return Token{}, &TokenEndpointError{Category: "invalid_response"}
-	}
-	if result.ExpiresIn > int64(maxTokenLifetime/time.Second) {
+	if err := json.Unmarshal(body, &result); err != nil || strings.TrimSpace(result.AccessToken) == "" || result.ExpiresIn <= 0 || result.ExpiresIn > int64(maxTokenLifetime/time.Second) {
 		return Token{}, &TokenEndpointError{Category: "invalid_response"}
 	}
 	return Token{AccessToken: result.AccessToken, ExpiresAt: now.Add(time.Duration(result.ExpiresIn) * time.Second)}, nil
+}
+
+func sendTokenRequest(client *http.Client, req *http.Request) ([]byte, error) {
+	response, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, &TokenEndpointError{Category: "canceled"}
+		}
+		if errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err) {
+			return nil, &TokenEndpointError{Category: "timeout"}
+		}
+		if isTLSError(err) {
+			return nil, &TokenEndpointError{Category: "tls"}
+		}
+		return nil, &TokenEndpointError{Category: "network"}
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxTokenResponse+1))
+	if err != nil || len(body) > maxTokenResponse {
+		return nil, &TokenEndpointError{Category: "invalid_response"}
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return nil, &TokenEndpointError{Category: "status", StatusCode: response.StatusCode}
+	}
+	return body, nil
 }
 
 func isTimeoutError(err error) bool {

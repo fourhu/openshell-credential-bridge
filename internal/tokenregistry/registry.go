@@ -1,4 +1,4 @@
-// Package tokenregistry holds private_key_jwt access tokens only in process memory.
+// Package tokenregistry holds externally refreshed tokens only in process memory.
 package tokenregistry
 
 import (
@@ -196,6 +196,11 @@ func (r *Registry) lookup(ctx context.Context, owner Owner, reference string, ob
 			return Value{}, true, ErrUnavailable
 		}
 		current.refreshing = false
+		// A proactive rotation can install a newer token between the lazy
+		// refresh callback returning and this lookup acquiring the lock.
+		if current.value.Token != "" && current.value.ExpiresAt.After(r.now()) {
+			value, err = current.value, nil
+		}
 		if err == nil && value.Token != "" && value.ExpiresAt.After(r.now()) {
 			current.value = value
 		} else if err == nil {
