@@ -146,6 +146,13 @@ func (c *Controller) Run(ctx context.Context) {
 	if c.Interval <= 0 {
 		return
 	}
+	initial := time.NewTimer(min(c.Interval, 5*time.Second))
+	defer initial.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-initial.C:
+	}
 	c.Reconcile(ctx)
 	ticker := time.NewTicker(c.Interval)
 	defer ticker.Stop()

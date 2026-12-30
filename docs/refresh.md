@@ -129,6 +129,12 @@ Provider listings, live observations and pending snapshots.
 
 ### Startup and retries
 
+With a positive `broker.checkInterval`, ordinary HCV background reconciliation
+first waits for the shorter of that interval and 5 seconds. Cancellation stops
+this wait; `0s` disables the worker. UDS resolution and observation callbacks
+remain immediate. Subsequent reconciliation keeps the normal interval, and
+PKJWT and Kubernetes login startup and refresh are not delayed.
+
 With no observations, the Bridge can publish one accepted initialization
 marker per Provider UID and Profile configuration. Gateway retries failed
 deliveries. Providers with no targets may wait until a normal sandbox startup.
@@ -188,4 +194,4 @@ availability under slower/custom delivery, pending external mutations, SIGKILL,
 OOM, restart backoff, repeated restarts or downtime beyond installed-token expiry.
 A failed native environment fetch still revokes static credentials by its normal
 fail-closed rules. Token expiry and workspace/owner/Vault authorization stay strict.
-Ordinary HCV startup and refresh semantics are unchanged.
+Ordinary HCV request-time reads and subsequent refresh periods are unchanged.
